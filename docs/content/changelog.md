@@ -11,6 +11,9 @@ keywords: [asciiam changelog, release notes, upgrade notes]
 
 ## Unreleased
 
+- Elapsed animation time now accumulates across capped presentation frames; per-instance frame and listener failures no longer stop healthy instances in the shared scheduler.
+- Renderer attempts use generation identity for async switching and disposal. The current mode/data plugin boundary, typed cell/options APIs, and browser benchmark runner are available, with broader lifecycle and physical-device validation still in the roadmap.
+- Web Utility JSON import excludes executable callbacks and unsafe keys, while layered code generation uses public layer snapshots.
 - **Behavior change:** `meshEnabled`/`imageEnabled` now default to `false` (`chartEnabled` already did) — `setImage()`/`setMesh()`/`setModel()` load a source but no longer show it until the corresponding flag is set explicitly. Fixed two built-in presets (`imageReveal`, `telemetryChart`) that never set their own flag and so never actually rendered anything.
 - `setLayers()` layers can now carry their own independent `image`/`imageOptions` and `meshPrimitive`/`model`/`modelOptions`, decoded and rasterized separately from the shared instance-wide image/mesh and from every other layer's, so different layers can show different sources at once. A layer without its own source still falls back to the shared one.
 - Added `autoQuality` (default `false`): steps `resolutionScale`, then `quality`, down under sustained frame-time pressure and back up under headroom, never past what was requested at construction. New `autoQualityChange` event.

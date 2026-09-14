@@ -61,6 +61,7 @@ Passing a container lets asciiam create and own its presentation canvas. Passing
 | `asciiam.presets` | record | Included option objects keyed by preset name. |
 | `asciiam.isSupported()` | method | Returns whether WebGL2 or Canvas 2D context creation succeeds. |
 | `asciiam.registerMode(name, fn)` | method | Registers a named custom cell callback. |
+| `asciiam.use(plugin)` | method | Installs a trusted API-v1 mode/data plugin and returns a disposable handle. |
 | `asciiam.createMeshPrimitive(name, options?)` | method | Creates a cube, plane, icosphere, or torus `MeshData`. |
 | `asciiam.loadModel(source, options?)` | async method | Decodes glTF 2.0 or GLB v2 without constructing a renderer. |
 | `asciiam.registerGltfDecoder(name, fn)` | method | Registers a custom glTF extension decoder (e.g., Draco / Meshopt). |
@@ -223,7 +224,9 @@ Passing a container lets asciiam create and own its presentation canvas. Passing
 | `setMode(mode)` | `void` | Selects a mode, resets local time, and interrupts manual sequence playback. |
 | `setLayers(layers)` | `this` | Configures multi-pass composition layers for zero-allocation per-frame rendering. |
 | `getLayers()` | `LayerConfig[]` | Returns active composition layers array. |
-| `setOption(key, value)` | `void` | Updates an option and rebuilds affected caches or state. |
+| `setOption(key, value)` | `void` | Validates and updates one typed option, rebuilding affected caches or state. |
+| `setOptions(partial)` | instance | Validates a batch before mutation, applies `quality` first, and coalesces font/grid work. Explicit values override quality-tier values. |
+| `setData(values)` | instance | Copies a finite numeric array-like snapshot for custom and registered modes; pass `null` to clear it. |
 | `setTarget(target)` | `void` | Moves the presentation canvas and target bindings. |
 | `setImage(source, options?)` | `Promise<HTMLImageElement \| null>` | Decodes an image; `ImageDecoder` captures GIF frames and delays when available. |
 | `clearImage()` | instance | Cancels pending image work and clears sampled image state without changing the active mode. |
@@ -240,6 +243,13 @@ Passing a container lets asciiam create and own its presentation canvas. Passing
 ### Live configuration
 
 Use `setOption()` for focused changes and `setMode()` when the animation algorithm changes. Renderer changes should go through `setRenderer()` so backend resources are replaced consistently. Calling `setMode()` while a manual sequence is running interrupts that sequence and emits the corresponding interruption events.
+
+`setOptions()` accepts a partial `asciiamOptions` object. Known numeric geometry and timing
+values must be finite and within their documented domains. `resolutionScale` clamps to
+`0.5`–`2`; invalid quality, renderer, mode, color-string type, callback, charset type, and
+layer override values throw before any field in the batch changes. CSS color syntax and
+nested media/chart objects are still browser/focused-setter concerns; a later side-effect
+error is not guaranteed to roll back an already applied update.
 
 ## Renderer methods
 
@@ -393,6 +403,7 @@ Keep the returned unsubscribe function when a listener belongs to a component li
 | `frame` | A frame is rendered. |
 | `rendererChange` | Requested or resolved renderer changes. |
 | `rendererFallback` | WebGL context loss switches presentation to Canvas 2D. |
+| `error` | A contained frame or event-listener failure; detail contains `error`, `phase`, and optional source `event`. |
 | `autoQualityChange` | `autoQuality` steps `resolutionScale` or `quality`; detail includes `reason` (`'pressure'` or `'recovery'`), the new `quality`/`resolutionScale`, and the measured `frameWorkMs`. |
 | `imageFramesReady` | Exact GIF capture completes; detail includes `frameCount` and total `duration` in seconds. |
 | `meshReady`, `meshClear` | Retained geometry is installed or released. |

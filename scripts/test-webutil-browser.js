@@ -41,7 +41,18 @@ async function verifyBrowser(browserType, browserName) {
         page.on("console", (message) => {
             if (message.type() === "error") browserErrors.push(message.text());
         });
-        await page.addInitScript(() => localStorage.setItem("asciiam:visited", "true"));
+        await page.addInitScript(() => {
+            localStorage.setItem("asciiam:visited", "true");
+            // This authoring/layout smoke intentionally uses the CPU canvas path.
+            // Headless SwiftShader WebGL2 at the utility's ultra grid can saturate
+            // the runner before controls become responsive. Backend performance
+            // and real-context correctness are separate AA-06 checks.
+            const nativeGetContext = HTMLCanvasElement.prototype.getContext;
+            HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+                if (type === "webgl2" || type === "webgpu") return null;
+                return nativeGetContext.call(this, type, ...args);
+            };
+        });
         await page.goto(`${origin}/webutil/`, { waitUntil: "networkidle" });
 
         const assetRevisions = await page.evaluate(() => {
@@ -166,6 +177,56 @@ async function verifyBrowser(browserType, browserName) {
             assert(size.width > 0 && size.height >= 44, `${id} is not a usable mobile target (${size.width}×${size.height})`);
         }
         assert.deepEqual(browserErrors, []);
+        await page.close();
+
+        // The site smoke above verifies ordinary multiple surfaces. This separate
+        // real-browser case deliberately fails the first of three library-owned
+        // instances and verifies that the other two keep presenting afterward.
+        const schedulerPage = await browser.newPage({ viewport: { width: 640, height: 360 } });
+        await schedulerPage.addScriptTag({ url: `${origin}/webutil/libs/asciiam.js` });
+        const failureSmoke = await schedulerPage.evaluate(async () => {
+            const hosts = Array.from({ length: 3 }, (_, index) => {
+                const host = document.createElement("div");
+                Object.assign(host.style, {
+                    position: "fixed", top: "0", left: `${index * 130}px`,
+                    width: "120px", height: "70px", pointerEvents: "none",
+                });
+                document.body.appendChild(host);
+                return host;
+            });
+            const errors = [];
+            const frameCounts = [0, 0];
+            const instances = hosts.map((host, index) => new window.asciiam(host, {
+                renderer: "canvas2d", respectReducedMotion: false,
+                ...(index === 0 ? {
+                    mode: "custom",
+                    customCell: () => { throw new Error("deliberate browser scheduler failure"); },
+                } : {}),
+            }));
+            instances[0].on("error", ({ phase, error }) => errors.push({ phase, message: error.message }));
+            instances[1].on("frame", () => frameCounts[0]++);
+            instances[2].on("frame", () => frameCounts[1]++);
+            instances.forEach((instance) => instance.start());
+            await new Promise((resolve) => setTimeout(resolve, 200));
+            const earlier = [...frameCounts];
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            const result = {
+                failedStopped: !instances[0]._running,
+                errors,
+                earlier,
+                later: [...frameCounts],
+                schedulerActive: window.asciiam._schedulerRaf !== null,
+            };
+            instances.forEach((instance) => instance.destroy());
+            hosts.forEach((host) => host.remove());
+            return result;
+        });
+        assert.equal(failureSmoke.failedStopped, true, `${browserName} failed surface kept running`);
+        assert.deepEqual(failureSmoke.errors, [{ phase: "frame", message: "deliberate browser scheduler failure" }]);
+        assert(failureSmoke.earlier.every((count) => count > 0), `${browserName} healthy surfaces did not draw`);
+        assert(failureSmoke.later.every((count, index) => count > failureSmoke.earlier[index]), `${browserName} healthy surfaces stopped after failure`);
+        assert.equal(failureSmoke.schedulerActive, true);
+        await schedulerPage.close();
         console.log(`${browserName} smoke passed: ${automatic.columns}×${automatic.rows} → ${detailed.columns}×${detailed.rows}`);
     } finally {
         await browser.close();

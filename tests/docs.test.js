@@ -9,6 +9,16 @@ import asciiam from '../src/asciiam.js';
 const projectFile = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
 describe('Hugo documentation source', () => {
+  it('keeps npm and JSR release identities aligned', () => {
+    const packageManifest = JSON.parse(projectFile('package.json'));
+    const jsrSource = projectFile('jsr.jsonc');
+    const jsrName = jsrSource.match(/"name"\s*:\s*"([^"]+)"/)?.[1];
+    const jsrVersion = jsrSource.match(/"version"\s*:\s*"([^"]+)"/)?.[1];
+
+    expect(jsrName).toBe(packageManifest.name);
+    expect(jsrVersion).toBe(packageManifest.version);
+  });
+
   it('generates gallery data from every included preset', () => {
     const data = JSON.parse(projectFile('docs/data/presets.json'));
     const packageManifest = JSON.parse(projectFile('package.json'));

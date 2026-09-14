@@ -73,6 +73,20 @@ and the limited-availability [WebGL timer-query extension](https://developer.moz
 
 All running instances share one `requestAnimationFrame` scheduler. Each instance retains independent timing, visibility, renderer, and target state. For galleries or grids, construct only visible previews and destroy off-screen instances after a short delay. Browsers limit the number of simultaneous WebGL contexts.
 
+## Frame caps and clocks
+
+`targetFPS` limits presentation frequency without changing elapsed animation time. An
+instance accumulates the visible, running time from skipped display ticks and consumes it
+on the next presented frame. Changing a cap between `60`, `30`, and `15` therefore changes
+drawing frequency rather than sequence duration or mode speed.
+
+Simulation time is multiplied by `speed`. Sequence durations, morph durations, image-frame
+playback, and interaction lifetimes use active elapsed time in milliseconds. Hidden,
+off-screen, and stopped intervals are discarded; resuming starts with a fresh timestamp so
+the scene does not jump forward by the suspended wall-clock interval. Sparse particle
+integration limits an individual integration step after a long visible stall while the
+timeline itself retains the complete elapsed duration.
+
 ## State preservation on grid resizing
 
 Dynamic container resizing and option changes (such as `density`, `fontSize`, or `resolutionScale`) trigger a logical grid recalculation. Stateful animation modes (`matrix`, `snow`, `sparkle`, `fire`, `starfield`, `orbit`) preserve active particle and rain-column coordinates during resizes by scaling positions relative to the new grid dimensions. This prevents animation drops from restarting at position zero when responsive viewports change.
@@ -118,7 +132,7 @@ Safari and WebKit engines exhibit known subpixel baseline text offsets. `calibra
 | `resolutionScale` | number | `1` | Scales logical grid detail; clamped to `0.5`–`2`. |
 | `autoQuality` | boolean | `false` | Automatically steps `resolutionScale`, then `quality`, down under sustained frame-time pressure and back up under headroom — never past what was requested at construction. |
 | `maxDPR` | number | tier value | Caps backing-store pixel ratio. |
-| `targetFPS` | number or `null` | `null` | Adds a per-instance frame cap when numeric. |
+| `targetFPS` | positive number or `null` | `null` | Caps presentation frequency without slowing elapsed animation time. |
 | `showStats` | boolean | `false` | Enables the compact attached output. |
 | `extendedStats` | boolean | `false` | Enables opt-in sampling and extended attached output. |
 | `getStats()` | method | — | Returns a structured diagnostics snapshot. |

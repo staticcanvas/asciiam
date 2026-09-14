@@ -53,6 +53,7 @@ await Promise.all([
     cp(new URL("../src/asciiam.js", import.meta.url), new URL("asciiam.mjs", docsLibrary)),
     cp(new URL("../src/mesh.js", import.meta.url), new URL("mesh.js", docsLibrary)),
     cp(new URL("../src/gltf.js", import.meta.url), new URL("gltf.js", docsLibrary)),
+    cp(new URL("../src/renderers.js", import.meta.url), new URL("renderers.js", docsLibrary)),
     cp(new URL("../branding/asciiam-logo.svg", import.meta.url), new URL("asciiam-logo.svg", docsBranding)),
     // The docs splash hero image itself is staged by scripts/generate-asset-manifest.js
     // (npm run prepare:bg, which runs first via the "prebuild"/"predev" hooks) — it's

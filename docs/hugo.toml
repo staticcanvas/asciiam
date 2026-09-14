@@ -9,7 +9,7 @@ disableKinds = ["taxonomy", "term", "RSS"]
 home = ["HTML", "JSON"]
 
 [params]
-description = "Reference documentation for the asciiam ASCII animation engine."
+description = "Reference documentation for the asciiam programmable ASCII graphics and animation engine."
 repositoryURL = "https://gitlab.com/staticcanvas/asciiam"
 gitlabURL = "https://gitlab.com/staticcanvas/asciiam"
 githubURL = "https://github.com/staticcanvas/asciiam"

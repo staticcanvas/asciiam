@@ -1,13 +1,14 @@
 /*            ⢎⡑ ⡎⠑ ⢀⣀ ⠄ ⡇  ⢀⣀ ⣀⡀ ⡞⠁
  * ⠉⠉ ⠉⠉ ⠉⠉   ⠣⠜ ⠣⠜ ⠣⠤ ⠇ ⠣⠭ ⠣⠤ ⡸⠑ ⠭⠕
  *
- * asciiam — dependency-free canvas engine for animated ASCII backgrounds
+ * asciiam — programmable ASCII graphics and animation engine
  * @module asciiam
  * @version 0.26.0
  * @author  Garvey K. Snow
  * @license MIT
  * @requires ./mesh.js for 3D primitive generation and cell rasterization
  * @requires ./gltf.js for glTF/GLB model loading
+ * @requires ./renderers.js for WebGL2 and WebGPU glyph presentation
  *
  * entry point. resolves a presentation backend (WebGPU, then WebGL2, then
  * Canvas 2D) and drives one shared requestAnimationFrame scheduler across every
@@ -25,6 +26,7 @@ import {
     normalizeMeshData,
 } from "./mesh.js";
 import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
+import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
 
 "use strict";
 
@@ -270,891 +272,6 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
      * @class
      * @private
      */
-    class WebGL2GlyphRenderer {
-        /**
-         * @param {HTMLCanvasElement} canvas - canvas to acquire a `webgl2` context from
-         * @param {Object} [options]
-         * @param {boolean} [options.desynchronized=true] - passed through to `getContext()`'s `desynchronized` hint
-         * @param {"high-performance"|"low-power"|"default"} [options.powerPreference="high-performance"] - passed through to `getContext()`
-         * @throws {Error} if a WebGL2 context could not be acquired
-         */
-        constructor(canvas, options = {}) {
-            this.canvas = canvas;
-            this.gl = canvas.getContext("webgl2", {
-                alpha: true,
-                antialias: false,
-                depth: false,
-                stencil: false,
-                desynchronized: options.desynchronized !== false,
-                powerPreference: options.powerPreference || "high-performance",
-                premultipliedAlpha: true,
-                preserveDrawingBuffer: true,
-            });
-            if (!this.gl) throw new Error("WebGL2 unavailable");
-            this.capacity = 4096;
-            this.count = 0;
-            this.stride = 12;
-            this.instances = new Float32Array(this.capacity * this.stride);
-            this.atlasKey = "";
-            this.gradientTextures = new Map();
-            this._initialize();
-        }
-
-        /**
-         * Compile one shader stage.
-         *
-         * @private
-         * @param {number} type - `gl.VERTEX_SHADER` or `gl.FRAGMENT_SHADER`
-         * @param {string} source - GLSL ES 3.00 source
-         * @returns {WebGLShader} the compiled shader
-         * @throws {Error} if compilation fails
-         */
-        _shader(type, source) {
-            const gl = this.gl;
-            const shader = gl.createShader(type);
-            gl.shaderSource(shader, source);
-            gl.compileShader(shader);
-            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || "WebGL shader compile failed");
-            return shader;
-        }
-
-        /**
-         * Compile and link a vertex/fragment shader pair into a program.
-         *
-         * @private
-         * @param {string} vertex - vertex shader GLSL ES 3.00 source
-         * @param {string} fragment - fragment shader GLSL ES 3.00 source
-         * @returns {WebGLProgram} the linked program
-         * @throws {Error} if either shader fails to compile or the program fails to link
-         */
-        _program(vertex, fragment) {
-            const gl = this.gl;
-            const program = gl.createProgram();
-            gl.attachShader(program, this._shader(gl.VERTEX_SHADER, vertex));
-            gl.attachShader(program, this._shader(gl.FRAGMENT_SHADER, fragment));
-            gl.linkProgram(program);
-            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || "WebGL program link failed");
-            return program;
-        }
-
-        /**
-         * Compile the glyph and surface shader programs, set up vertex array objects
-         * and buffers (a static unit-quad corner buffer shared by both, and the
-         * per-instance rect/uv/color buffer for glyphs), and enable premultiplied-alpha
-         * blending. Called once from the constructor.
-         *
-         * @private
-         * @returns {void}
-         * @throws {Error} if any shader/program fails to compile or link
-         */
-        _initialize() {
-            const gl = this.gl;
-            this.program = this._program(`#version 300 es
-                in vec2 a_corner;
-                in vec4 a_rect;
-                in vec4 a_uv;
-                in vec4 a_color;
-                uniform vec2 u_viewport;
-                out vec2 v_uv;
-                out vec4 v_color;
-                out vec2 v_position;
-                void main() {
-                    vec2 pixel = a_rect.xy + a_corner * a_rect.zw;
-                    vec2 clip = pixel / u_viewport * 2.0 - 1.0;
-                    gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-                    v_uv = mix(a_uv.xy, a_uv.zw, a_corner);
-                    v_color = a_color;
-                    v_position = pixel / u_viewport;
-                }`, `#version 300 es
-                precision mediump float;
-                uniform sampler2D u_atlas;
-                uniform sampler2D u_gradient;
-                uniform bool u_use_gradient;
-                uniform int u_gradient_type;
-                uniform float u_gradient_angle;
-                in vec2 v_uv;
-                in vec4 v_color;
-                in vec2 v_position;
-                out vec4 outColor;
-                void main() {
-                    float mask = texture(u_atlas, v_uv).a;
-                    if (mask < 0.01) discard;
-                    vec4 color = v_color;
-                    if (u_use_gradient) {
-                        vec2 p = v_position - vec2(0.5);
-                        float t;
-                        if (u_gradient_type == 1) t = clamp(length(p) * 1.4142, 0.0, 1.0);
-                        else {
-                            vec2 dir = vec2(cos(u_gradient_angle), sin(u_gradient_angle));
-                            t = clamp(dot(p, dir) + 0.5, 0.0, 1.0);
-                        }
-                        color.rgb = texture(u_gradient, vec2(t, 0.5)).rgb;
-                    }
-                    outColor = vec4(color.rgb * color.a, color.a) * mask;
-                }`);
-            this.surfaceProgram = this._program(`#version 300 es
-                in vec2 a_corner;
-                out vec2 v_position;
-                void main() { v_position = a_corner; gl_Position = vec4(a_corner * 2.0 - 1.0, 0.0, 1.0); }`, `#version 300 es
-                precision mediump float;
-                uniform sampler2D u_gradient;
-                uniform vec4 u_color;
-                uniform bool u_use_gradient;
-                uniform int u_gradient_type;
-                uniform float u_gradient_angle;
-                in vec2 v_position;
-                out vec4 outColor;
-                void main() {
-                    vec4 color = u_color;
-                    if (u_use_gradient) {
-                        vec2 p = v_position - vec2(0.5);
-                        float t = u_gradient_type == 1 ? clamp(length(p) * 1.4142, 0.0, 1.0)
-                            : clamp(dot(p, vec2(cos(u_gradient_angle), sin(u_gradient_angle))) + 0.5, 0.0, 1.0);
-                        color.rgb = texture(u_gradient, vec2(t, 0.5)).rgb;
-                    }
-                    outColor = vec4(color.rgb * color.a, color.a);
-                }`);
-            this.vao = gl.createVertexArray();
-            gl.bindVertexArray(this.vao);
-            this.cornerBuffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.cornerBuffer);
-            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
-            const corner = gl.getAttribLocation(this.program, "a_corner");
-            gl.enableVertexAttribArray(corner);
-            gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
-            this.instanceBuffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
-            gl.bufferData(gl.ARRAY_BUFFER, this.instances.byteLength, gl.DYNAMIC_DRAW);
-            [["a_rect", 4, 0], ["a_uv", 4, 4], ["a_color", 4, 8]].forEach(([name, size, offset]) => {
-                const location = gl.getAttribLocation(this.program, name);
-                gl.enableVertexAttribArray(location);
-                gl.vertexAttribPointer(location, size, gl.FLOAT, false, this.stride * 4, offset * 4);
-                gl.vertexAttribDivisor(location, 1);
-            });
-            this.surfaceVao = gl.createVertexArray();
-            gl.bindVertexArray(this.surfaceVao);
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.cornerBuffer);
-            const surfaceCorner = gl.getAttribLocation(this.surfaceProgram, "a_corner");
-            gl.enableVertexAttribArray(surfaceCorner);
-            gl.vertexAttribPointer(surfaceCorner, 2, gl.FLOAT, false, 0, 0);
-            gl.enable(gl.BLEND);
-            gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        }
-
-        /**
-         * Update the GL viewport to match the backing canvas size.
-         *
-         * @param {number} width - drawing-buffer width in device pixels
-         * @param {number} height - drawing-buffer height in device pixels
-         * @returns {void}
-         */
-        resize(width, height) {
-            this.gl.viewport(0, 0, width, height);
-        }
-
-        /**
-         * Upload a new glyph atlas texture, replacing the current one. A no-op if
-         * `key` already matches the currently-bound atlas (cache-key equality check,
-         * not a pixel comparison).
-         *
-         * @param {CanvasImageSource} source - the atlas canvas/image to upload
-         * @param {string} key - opaque cache key identifying this atlas's content
-         * @returns {void}
-         */
-        setAtlas(source, key) {
-            if (key === this.atlasKey) return;
-            const gl = this.gl;
-            if (!this.atlasTexture) this.atlasTexture = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
-            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-            this.atlasKey = key;
-        }
-
-        /**
-         * @param {string} key - gradient cache key, see {@link WebGL2GlyphRenderer#setGradient}
-         * @returns {boolean} true if a gradient texture is already cached under `key`
-         */
-        hasGradient(key) {
-            return this.gradientTextures.has(key);
-        }
-
-        /**
-         * Upload a gradient strip texture, or return the already-cached one for `key`.
-         * The cache is capped at 8 entries with FIFO (insertion-order) eviction —
-         * least-recently-*inserted*, not least-recently-*used*, to keep this cheap.
-         *
-         * @param {CanvasImageSource|null} source - a 1D gradient strip (e.g. a 256x1 canvas); ignored if `key` is already cached
-         * @param {string} key - opaque cache key identifying this gradient's content (and, for animated gradients, its current time step)
-         * @returns {WebGLTexture|null} the gradient texture, or null if `source` was falsy and `key` wasn't already cached
-         */
-        setGradient(source, key) {
-            if (!source || this.gradientTextures.has(key)) return this.gradientTextures.get(key) || null;
-            const gl = this.gl;
-            const texture = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, texture);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-            this.gradientTextures.set(key, texture);
-            if (this.gradientTextures.size > 8) {
-                const oldest = this.gradientTextures.keys().next().value;
-                gl.deleteTexture(this.gradientTextures.get(oldest));
-                this.gradientTextures.delete(oldest);
-            }
-            return texture;
-        }
-
-        /**
-         * Begin a frame: reset the glyph instance count and either clear the canvas
-         * to `clearColor` or preserve its current contents (for the trail-persistence
-         * effect, which composites a low-alpha overlay instead of clearing).
-         *
-         * @param {number[]} clearColor - `[r, g, b, a]` in 0-1, used only when `preserve` is false
-         * @param {boolean} [preserve=false] - skip the clear, leaving prior frame content in the color buffer
-         * @returns {void}
-         */
-        begin(clearColor, preserve = false) {
-            const gl = this.gl;
-            this.count = 0;
-            if (!preserve) {
-                gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
-                gl.clear(gl.COLOR_BUFFER_BIT);
-            }
-        }
-
-        /**
-         * Draw one full-viewport flat or gradient-filled quad — used for the trail
-         * overlay and the backdrop layer, neither of which involve glyph geometry.
-         *
-         * @param {number[]} color - `[r, g, b, a]` in 0-1
-         * @param {{textureKey: string, type?: "linear"|"radial", angle?: number}|null} [gradient] - active gradient, or null for a flat fill
-         * @returns {void}
-         */
-        surface(color, gradient = null) {
-            const gl = this.gl;
-            gl.useProgram(this.surfaceProgram);
-            gl.bindVertexArray(this.surfaceVao);
-            gl.uniform4fv(gl.getUniformLocation(this.surfaceProgram, "u_color"), color);
-            this._gradientUniforms(this.surfaceProgram, gradient);
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-        }
-
-        /**
-         * Append one glyph instance to the pending batch, growing the backing typed
-         * array (doubling capacity) if it's full. Instances accumulate here across
-         * many calls within a frame and are uploaded together by {@link WebGL2GlyphRenderer#flush}.
-         *
-         * @param {number} x - destination pixel x (top-left, atlas padding already subtracted by the caller)
-         * @param {number} y - destination pixel y (top-left, atlas padding already subtracted by the caller)
-         * @param {number} width - destination tile width in pixels
-         * @param {number} height - destination tile height in pixels
-         * @param {Float32Array} uv - flat atlas UV rect array, 4 floats per tile (`[u0, v0, u1, v1, ...]`)
-         * @param {number} uvOffset - index into `uv` where this glyph's 4-float UV rect starts
-         * @param {number[]} color - `[r, g, b, a]` in 0-1
-         * @param {number} opacity - multiplied into the color's alpha channel
-         * @returns {void}
-         */
-        push(x, y, width, height, uv, uvOffset, color, opacity) {
-            if (this.count >= this.capacity) {
-                this.capacity *= 2;
-                const grown = new Float32Array(this.capacity * this.stride);
-                grown.set(this.instances);
-                this.instances = grown;
-            }
-            const offset = this.count++ * this.stride;
-            const data = this.instances;
-            data[offset] = x;
-            data[offset + 1] = y;
-            data[offset + 2] = width;
-            data[offset + 3] = height;
-            data[offset + 4] = uv[uvOffset];
-            data[offset + 5] = uv[uvOffset + 1];
-            data[offset + 6] = uv[uvOffset + 2];
-            data[offset + 7] = uv[uvOffset + 3];
-            data[offset + 8] = color[0];
-            data[offset + 9] = color[1];
-            data[offset + 10] = color[2];
-            data[offset + 11] = color[3] * opacity;
-        }
-
-        /**
-         * Bind the active gradient (if any) to a program's `u_use_gradient`/
-         * `u_gradient_type`/`u_gradient_angle`/`u_gradient` uniforms. Shared by both
-         * the glyph and surface programs.
-         *
-         * @private
-         * @param {WebGLProgram} program - program whose uniforms should be set (must declare the gradient uniform set)
-         * @param {{textureKey: string, type?: "linear"|"radial", angle?: number}|null} gradient - active gradient, or null to disable it for this draw
-         * @returns {void}
-         */
-        _gradientUniforms(program, gradient) {
-            const gl = this.gl;
-            const texture = gradient ? this.gradientTextures.get(gradient.textureKey) : null;
-            const enabled = !!texture;
-            gl.uniform1i(gl.getUniformLocation(program, "u_use_gradient"), enabled ? 1 : 0);
-            gl.uniform1i(gl.getUniformLocation(program, "u_gradient_type"), gradient?.type === "radial" ? 1 : 0);
-            gl.uniform1f(gl.getUniformLocation(program, "u_gradient_angle"), ((gradient?.angle || 0) * Math.PI) / 180);
-            if (enabled) {
-                gl.activeTexture(gl.TEXTURE1);
-                gl.bindTexture(gl.TEXTURE_2D, texture);
-                gl.uniform1i(gl.getUniformLocation(program, "u_gradient"), 1);
-            }
-        }
-
-        /**
-         * Upload the accumulated glyph instance batch and draw it in one instanced
-         * call. A no-op if nothing was pushed this frame.
-         *
-         * @param {number} width - viewport width in device pixels, for NDC conversion in the shader
-         * @param {number} height - viewport height in device pixels, for NDC conversion in the shader
-         * @param {{textureKey: string, type?: "linear"|"radial", angle?: number}|null} [gradient] - active gradient applied uniformly to every glyph in the batch, or null
-         * @returns {void}
-         */
-        flush(width, height, gradient = null) {
-            if (!this.count) return;
-            const gl = this.gl;
-            gl.useProgram(this.program);
-            gl.bindVertexArray(this.vao);
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceBuffer);
-            if (this.instances.byteLength > gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE)) {
-                gl.bufferData(gl.ARRAY_BUFFER, this.instances.byteLength, gl.DYNAMIC_DRAW);
-            }
-            gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instances.subarray(0, this.count * this.stride));
-            gl.uniform2f(gl.getUniformLocation(this.program, "u_viewport"), width, height);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, this.atlasTexture);
-            gl.uniform1i(gl.getUniformLocation(this.program, "u_atlas"), 0);
-            this._gradientUniforms(this.program, gradient);
-            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
-        }
-
-        /**
-         * Reads adapter strings once, only for explicitly enabled diagnostics
-         * (`showStats`/`extendedStats`); caches the result for subsequent calls since
-         * `WEBGL_debug_renderer_info` queries are not free and the answer can't change
-         * mid-session. Falls back to generic `VENDOR`/`RENDERER` parameters, then to
-         * placeholder strings, if the debug extension or query itself is unavailable
-         * (privacy controls commonly reject `WEBGL_debug_renderer_info`).
-         *
-         * @returns {{vendor: string, renderer: string}} best-effort adapter description
-         */
-        getAdapterInfo() {
-            if (this._adapterInfo) return this._adapterInfo;
-            const gl = this.gl;
-            let vendor = "unavailable";
-            let renderer = "WebGL2";
-            try {
-                const extension = gl.getExtension?.("WEBGL_debug_renderer_info");
-                if (extension) {
-                    vendor = String(gl.getParameter(extension.UNMASKED_VENDOR_WEBGL) || vendor);
-                    renderer = String(gl.getParameter(extension.UNMASKED_RENDERER_WEBGL) || renderer);
-                } else if (typeof gl.getParameter === "function") {
-                    vendor = String(gl.getParameter(gl.VENDOR) || vendor);
-                    renderer = String(gl.getParameter(gl.RENDERER) || renderer);
-                }
-            } catch {
-                // Privacy controls and context loss may reject adapter queries.
-            }
-            this._adapterInfo = { vendor, renderer };
-            return this._adapterInfo;
-        }
-
-        /**
-         * Release every GPU resource this renderer owns (atlas texture, gradient
-         * textures, buffers, shader programs). Does not lose the WebGL context itself.
-         *
-         * @returns {void}
-         */
-        destroy() {
-            const gl = this.gl;
-            if (this.atlasTexture) gl.deleteTexture(this.atlasTexture);
-            this.gradientTextures.forEach((texture) => gl.deleteTexture(texture));
-            this.gradientTextures.clear();
-            [this.cornerBuffer, this.instanceBuffer].forEach((buffer) => { if (buffer) gl.deleteBuffer(buffer); });
-            [this.program, this.surfaceProgram].forEach((program) => { if (program) gl.deleteProgram(program); });
-        }
-    }
-
-    /**
-     * WebGPUGlyphRenderer
-     * ─────────────────────────────────────────────
-     * Experimental WebGPU presentation backend. The owning `asciiam` instance still
-     * resolves animation cells; this class owns only the configured canvas, atlas,
-     * instance buffer, and GPU command submission. Initialization is asynchronous
-     * (`ready`, a Promise resolving to `this`) — callers must not draw until it
-     * settles, since adapter/device acquisition can fail or simply take time.
-     *
-     * @class
-     * @private
-     */
-    class WebGPUGlyphRenderer {
-        /**
-         * @param {HTMLCanvasElement} canvas - canvas to acquire a `webgpu` context from
-         * @param {Object} [options]
-         * @param {"high-performance"|"low-power"|"default"} [options.powerPreference="high-performance"] - forwarded to `requestAdapter()`
-         */
-        constructor(canvas, options = {}) {
-            this.canvas = canvas;
-            this.capacity = 4096;
-            this.count = 0;
-            this.stride = 12;
-            this.instances = new Float32Array(this.capacity * this.stride);
-            this.atlasKey = "";
-            this.gradientSources = new Map();
-            this.gradientViews = new Map();
-            this.bindGroups = new Map();
-            this.uniformValues = new Float32Array(12);
-            this._uniformSlots = [];
-            this._uniformSlotIndex = 0;
-            this.ready = this._initialize(options);
-        }
-
-        /**
-         * Acquire a GPU adapter/device and configure the canvas context. Sets
-         * `this.device`/`this.adapter`/`this.context`/`this.format` and builds the
-         * render pipelines on success. Assigned to `this.ready` by the constructor;
-         * callers await that rather than calling this directly.
-         *
-         * @private
-         * @async
-         * @param {Object} options - see constructor options
-         * @returns {Promise<WebGPUGlyphRenderer>} resolves to `this` once ready to draw
-         * @throws {Error} if not in a secure context, no adapter/device/context is available
-         */
-        async _initialize(options) {
-            if (!globalThis.isSecureContext || !globalThis.navigator?.gpu) throw new Error("WebGPU unavailable: secure context or navigator.gpu missing");
-            const adapter = await globalThis.navigator.gpu.requestAdapter({ powerPreference: options.powerPreference || "high-performance" });
-            if (!adapter) throw new Error("WebGPU unavailable: no adapter");
-            const device = await adapter.requestDevice();
-            const context = this.canvas.getContext("webgpu");
-            if (!context) throw new Error("WebGPU canvas context unavailable");
-            this.adapter = adapter;
-            this.device = device;
-            this.context = context;
-            this.format = globalThis.navigator.gpu.getPreferredCanvasFormat();
-            this.context.configure({ device, format: this.format, alphaMode: "premultiplied" });
-            this._buildPipelines();
-            device.lost.then((info) => {
-                if (this._destroyed || !this.onDeviceLost) return;
-                this.onDeviceLost(info?.reason || "device-lost");
-            });
-            this._resizePending = true;
-            return this;
-        }
-
-        /**
-         * Compile the shared WGSL shader module, build the glyph and surface render
-         * pipelines (premultiplied-alpha "one, one-minus-src-alpha" blending, matching
-         * the WebGL2 backend), and allocate the static corner/instance/sampler/1x1
-         * fallback-texture GPU resources. Called once from {@link WebGPUGlyphRenderer#_initialize}.
-         *
-         * @private
-         * @returns {void}
-         */
-        _buildPipelines() {
-            const device = this.device;
-            const shader = device.createShaderModule({ code: `
-                struct Uniforms { viewport: vec2f, color: vec4f, useGradient: f32 };
-                @group(0) @binding(0) var<uniform> uniforms: Uniforms;
-                @group(0) @binding(1) var atlas: texture_2d<f32>;
-                @group(0) @binding(2) var atlasSampler: sampler;
-                @group(0) @binding(3) var gradient: texture_2d<f32>;
-                @group(0) @binding(4) var gradientSampler: sampler;
-
-                struct VertexInput {
-                    @location(0) corner: vec2f,
-                    @location(1) rect: vec4f,
-                    @location(2) uv: vec4f,
-                    @location(3) cellColor: vec4f,
-                };
-                struct VertexOutput {
-                    @builtin(position) position: vec4f,
-                    @location(0) uv: vec2f,
-                    @location(1) color: vec4f,
-                    @location(2) screen: vec2f,
-                };
-
-                @vertex fn glyphVertex(input: VertexInput) -> VertexOutput {
-                    var out: VertexOutput;
-                    let pixel = input.rect.xy + input.corner * input.rect.zw;
-                    let clip = pixel / uniforms.viewport * 2.0 - 1.0;
-                    out.position = vec4f(clip.x, -clip.y, 0.0, 1.0);
-                    out.uv = mix(input.uv.xy, input.uv.zw, input.corner);
-                    out.color = input.cellColor;
-                    out.screen = pixel / uniforms.viewport;
-                    return out;
-                }
-
-                @fragment fn glyphFragment(input: VertexOutput) -> @location(0) vec4f {
-                    let mask = textureSample(atlas, atlasSampler, input.uv).a;
-                    if (mask < 0.01) { discard; }
-                    var color = input.color;
-                    if (uniforms.useGradient > 0.5) {
-                        let t = clamp(input.screen.x, 0.0, 1.0);
-                        color = vec4f(textureSample(gradient, gradientSampler, vec2f(t, 0.5)).rgb, color.a);
-                    }
-                    return vec4f(color.rgb * color.a, color.a) * mask;
-                }
-
-                @vertex fn surfaceVertex(@location(0) corner: vec2f) -> @builtin(position) vec4f {
-                    return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
-                }
-                @fragment fn surfaceFragment() -> @location(0) vec4f {
-                    let color = uniforms.color;
-                    return vec4f(color.rgb * color.a, color.a);
-                }
-            ` });
-            const blend = { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } };
-            this.glyphPipeline = device.createRenderPipeline({
-                layout: "auto",
-                vertex: { module: shader, entryPoint: "glyphVertex", buffers: [
-                    { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] },
-                    { arrayStride: this.stride * 4, stepMode: "instance", attributes: [
-                        { shaderLocation: 1, offset: 0, format: "float32x4" },
-                        { shaderLocation: 2, offset: 16, format: "float32x4" },
-                        { shaderLocation: 3, offset: 32, format: "float32x4" },
-                    ] },
-                ] },
-                fragment: { module: shader, entryPoint: "glyphFragment", targets: [{ format: this.format, blend }] },
-                primitive: { topology: "triangle-strip" },
-            });
-            this.surfacePipeline = device.createRenderPipeline({
-                layout: "auto",
-                vertex: { module: shader, entryPoint: "surfaceVertex", buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x2" }] }] },
-                fragment: { module: shader, entryPoint: "surfaceFragment", targets: [{ format: this.format, blend }] },
-                primitive: { topology: "triangle-strip" },
-            });
-            const bufferUsage = globalThis.GPUBufferUsage;
-            const textureUsage = globalThis.GPUTextureUsage;
-            // Pooled per-draw-call uniform state — see _acquireUniformSlot (initialized in
-            // the constructor since destroy() can run before this method ever does, e.g.
-            // when adapter/device acquisition itself fails).
-            this.cornerBuffer = device.createBuffer({ size: 32, usage: bufferUsage.VERTEX | bufferUsage.COPY_DST });
-            device.queue.writeBuffer(this.cornerBuffer, 0, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]));
-            this.instanceBuffer = device.createBuffer({ size: this.instances.byteLength, usage: bufferUsage.VERTEX | bufferUsage.COPY_DST });
-            this.sampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-            this.gradientSampler = device.createSampler({ minFilter: "linear", magFilter: "linear" });
-            this._emptyTexture = device.createTexture({ size: [1, 1], format: "rgba8unorm", usage: textureUsage.TEXTURE_BINDING | textureUsage.COPY_DST });
-            device.queue.writeTexture({ texture: this._emptyTexture }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
-        }
-
-        /**
-         * Record the target presentation size. A no-op while the device isn't ready
-         * yet — {@link WebGPUGlyphRenderer#_initialize} sets `_resizePending` in that
-         * case so the caller can detect a resize is still owed once it settles.
-         *
-         * @param {number} width - drawing-buffer width in device pixels
-         * @param {number} height - drawing-buffer height in device pixels
-         * @returns {void}
-         */
-        resize(width, height) {
-            if (!this.device) return;
-            this.width = width;
-            this.height = height;
-            this._resizePending = false;
-        }
-
-        /**
-         * Upload a new glyph atlas texture, replacing the current one, and clear the
-         * bind-group cache (every cached glyph bind group referenced the old atlas
-         * view). A no-op while the device isn't ready, or if `key` already matches the
-         * currently-bound atlas.
-         *
-         * @param {CanvasImageSource} source - the atlas canvas/image to upload
-         * @param {string} key - opaque cache key identifying this atlas's content
-         * @returns {void}
-         */
-        setAtlas(source, key) {
-            if (!this.device || key === this.atlasKey) return;
-            this.atlasTexture?.destroy();
-            const textureUsage = globalThis.GPUTextureUsage;
-            this.atlasTexture = this.device.createTexture({ size: [source.width, source.height], format: "rgba8unorm", usage: textureUsage.TEXTURE_BINDING | textureUsage.COPY_DST | textureUsage.RENDER_ATTACHMENT });
-            this.device.queue.copyExternalImageToTexture({ source }, { texture: this.atlasTexture }, [source.width, source.height]);
-            this.atlasKey = key;
-            this.atlasView = this.atlasTexture.createView();
-            this.bindGroups.clear();
-        }
-
-        /**
-         * @param {string} key - gradient cache key, see {@link WebGPUGlyphRenderer#setGradient}
-         * @returns {boolean} true if a gradient texture is already cached under `key`
-         */
-        hasGradient(key) { return this.gradientSources.has(key); }
-
-        /**
-         * Upload a gradient strip texture, or reuse the already-cached one for `key`.
-         * The texture (and its matching view) cache is capped at 8 entries with FIFO
-         * eviction; the bind-group cache is only invalidated when an eviction actually
-         * happens here, not on every new key — an animated gradient (a new key roughly
-         * every 50ms) would otherwise defeat WebGPU bind-group caching for the whole
-         * scene on every frame.
-         *
-         * @param {CanvasImageSource|null} source - a 1D gradient strip (e.g. a 256x1 canvas); ignored if `key` is already cached or the device isn't ready
-         * @param {string} key - opaque cache key identifying this gradient's content (and, for animated gradients, its current time step)
-         * @returns {void}
-         */
-        setGradient(source, key) {
-            if (!this.device || !source || this.gradientSources.has(key)) return;
-            const textureUsage = globalThis.GPUTextureUsage;
-            const texture = this.device.createTexture({ size: [source.width, source.height], format: "rgba8unorm", usage: textureUsage.TEXTURE_BINDING | textureUsage.COPY_DST | textureUsage.RENDER_ATTACHMENT });
-            this.device.queue.copyExternalImageToTexture({ source }, { texture }, [source.width, source.height]);
-            this.gradientSources.set(key, texture);
-            this.gradientViews.set(key, texture.createView());
-            if (this.gradientSources.size > 8) {
-                const oldest = this.gradientSources.keys().next().value;
-                this.gradientSources.get(oldest)?.destroy();
-                this.gradientSources.delete(oldest);
-                // gradientViews shares gradientTextures/gradientSources' keys but was never
-                // trimmed alongside it — left to grow forever, and any cached bind group
-                // that still names the evicted key would keep pointing at a view of an
-                // already-destroyed texture. Only clear bindGroups here, on an actual
-                // eviction, rather than on every new gradient key: an animated gradient
-                // (a new key roughly every 50ms) would otherwise defeat bind-group caching
-                // for the entire scene on every single frame.
-                this.gradientViews.delete(oldest);
-                this.bindGroups.clear();
-            }
-        }
-
-        /**
-         * Begin a frame: reset the glyph instance count and uniform-slot pool index,
-         * open a command encoder and render pass, and either clear the canvas to
-         * `clearColor` or preserve its current contents (for the trail-persistence
-         * effect). A no-op while the device isn't ready.
-         *
-         * @param {number[]} clearColor - `[r, g, b, a]` in 0-1, used only when `preserve` is false
-         * @param {boolean} [preserve=false] - skip the clear, leaving prior frame content (`loadOp: "load"` instead of `"clear"`)
-         * @returns {void}
-         */
-        begin(clearColor, preserve = false) {
-            if (!this.device) return;
-            this.count = 0;
-            this._uniformSlotIndex = 0;
-            this.encoder = this.device.createCommandEncoder();
-            this.pass = this.encoder.beginRenderPass({ colorAttachments: [{ view: this.context.getCurrentTexture().createView(), clearValue: { r: clearColor[0], g: clearColor[1], b: clearColor[2], a: clearColor[3] }, loadOp: preserve ? "load" : "clear", storeOp: "store" }] });
-        }
-
-        /**
-         * Returns a distinct `{ buffer }` for each draw call within one frame (index
-         * reset by {@link WebGPUGlyphRenderer#begin}/{@link WebGPUGlyphRenderer#_beginLoadedPass}),
-         * growing the pool lazily and reusing it across frames. Every draw recorded
-         * before `queue.submit()` must read its *own* uniform buffer —
-         * `writeBuffer()` calls made before `submit()` all land before any of that
-         * submission's draws execute, so draws that shared one buffer would all read
-         * whichever draw's uniforms were written *last*, not their own (this is how the
-         * trail/backdrop "surface" quads used to render solid white: `flush()`'s own,
-         * unrelated glyph-pipeline uniform write of `[1,1,1,1]` always happened last).
-         *
-         * @private
-         * @returns {{buffer: GPUBuffer}} the next pooled uniform slot for this frame
-         */
-        _acquireUniformSlot() {
-            let slot = this._uniformSlots[this._uniformSlotIndex];
-            if (!slot) {
-                const bufferUsage = globalThis.GPUBufferUsage;
-                slot = { buffer: this.device.createBuffer({ size: 48, usage: bufferUsage.UNIFORM | bufferUsage.COPY_DST }) };
-                this._uniformSlots[this._uniformSlotIndex] = slot;
-            }
-            this._uniformSlotIndex++;
-            return slot;
-        }
-
-        /**
-         * Write one draw call's uniform values (viewport, color, gradient flag) into a
-         * pooled slot's buffer. WGSL struct layout: `viewport` (vec2f, offset 0) is
-         * padded to 16 bytes so `color` (vec4f) can start at its required 16-byte
-         * alignment (offset 4 in float units), and the struct itself rounds up to a
-         * 16-byte multiple (48 bytes / 12 floats) to hold trailing `useGradient` (f32,
-         * offset 8).
-         *
-         * @private
-         * @param {{buffer: GPUBuffer}} slot - target slot, see {@link WebGPUGlyphRenderer#_acquireUniformSlot}
-         * @param {number[]} color - `[r, g, b, a]` in 0-1
-         * @param {boolean} [useGradient=false] - whether the shader should sample the bound gradient texture instead of using `color` directly
-         * @returns {void}
-         */
-        _uniforms(slot, color, useGradient = false) {
-            // WGSL struct layout: viewport (vec2f, offset 0) is padded to 16 bytes so
-            // color (vec4f) can start at its required 16-byte alignment (offset 4 in
-            // float units), and the struct itself rounds up to a 16-byte multiple (48
-            // bytes / 12 floats) to hold trailing useGradient (f32, offset 8).
-            const values = this.uniformValues;
-            values[0] = this.width || 1; values[1] = this.height || 1;
-            values[4] = color[0]; values[5] = color[1]; values[6] = color[2]; values[7] = color[3];
-            values[8] = useGradient ? 1 : 0;
-            this.device.queue.writeBuffer(slot.buffer, 0, values);
-        }
-
-        /**
-         * Write `slot`'s uniforms, then return a bind group referencing it — cached
-         * per (uniform-slot ordinal position, pipeline, gradient key) so a repeat draw
-         * shape within a frame doesn't re-create a `GPUBindGroup` every time.
-         *
-         * @private
-         * @param {{buffer: GPUBuffer}} slot - target slot, see {@link WebGPUGlyphRenderer#_acquireUniformSlot}
-         * @param {GPURenderPipeline} pipeline - `this.glyphPipeline` or `this.surfacePipeline`; determines which bind group layout/entries are built
-         * @param {number[]} color - `[r, g, b, a]` in 0-1
-         * @param {boolean} [useGradient=false] - whether the shader should sample the bound gradient texture instead of using `color` directly
-         * @returns {GPUBindGroup} the bind group for this draw
-         */
-        _bindGroup(slot, pipeline, color, useGradient = false) {
-            this._uniforms(slot, color, useGradient);
-            const cacheKey = `${this._uniformSlotIndex}:${pipeline === this.glyphPipeline ? `glyph:${this._gradientKey || "none"}` : "surface"}`;
-            const cached = this.bindGroups.get(cacheKey);
-            if (cached) return cached;
-            const entries = [{ binding: 0, resource: { buffer: slot.buffer } }];
-            if (pipeline === this.glyphPipeline) entries.push(
-                { binding: 1, resource: this.atlasView || this._emptyTexture.createView() },
-                { binding: 2, resource: this.sampler },
-                { binding: 3, resource: this.gradientViews.get(this._gradientKey) || this._emptyTexture.createView() },
-                { binding: 4, resource: this.gradientSampler },
-            );
-            const bindGroup = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
-            this.bindGroups.set(cacheKey, bindGroup);
-            return bindGroup;
-        }
-
-        /**
-         * Draw one full-viewport flat or gradient-filled quad — used for the trail
-         * overlay and the backdrop layer. If no pass is already open (called outside
-         * a `begin()`/`flush()` bracket), opens a self-contained load-preserving pass
-         * and submits it immediately afterward; otherwise draws into the currently
-         * open pass, leaving submission to the caller.
-         *
-         * @param {number[]} color - `[r, g, b, a]` in 0-1
-         * @param {{textureKey: string, type?: "linear"|"radial", angle?: number}|null} [gradient] - active gradient, or null for a flat fill
-         * @returns {void}
-         */
-        surface(color, gradient = null) {
-            if (!this.device) return;
-            const standalone = !this.pass;
-            if (standalone) this._beginLoadedPass();
-            this._gradientKey = gradient?.textureKey || "";
-            const slot = this._acquireUniformSlot();
-            this.pass.setPipeline(this.surfacePipeline);
-            this.pass.setBindGroup(0, this._bindGroup(slot, this.surfacePipeline, color, !!this._gradientKey));
-            this.pass.setVertexBuffer(0, this.cornerBuffer);
-            this.pass.draw(4);
-            if (standalone) {
-                this.pass.end();
-                this.device.queue.submit([this.encoder.finish()]);
-                this.pass = null;
-            }
-        }
-
-        /**
-         * Open a render pass that preserves existing canvas content (`loadOp: "load"`)
-         * instead of clearing it — used by {@link WebGPUGlyphRenderer#surface} when
-         * called outside a `begin()`/`flush()` bracket.
-         *
-         * @private
-         * @returns {void}
-         */
-        _beginLoadedPass() {
-            this._uniformSlotIndex = 0;
-            this.encoder = this.device.createCommandEncoder();
-            this.pass = this.encoder.beginRenderPass({ colorAttachments: [{ view: this.context.getCurrentTexture().createView(), loadOp: "load", storeOp: "store" }] });
-        }
-
-        /**
-         * Append one glyph instance to the pending batch, growing the backing typed
-         * array and re-creating the GPU instance buffer (doubling capacity) if full.
-         * Instances accumulate here across many calls within a frame and are uploaded
-         * together by {@link WebGPUGlyphRenderer#flush}.
-         *
-         * @param {number} x - destination pixel x (top-left, atlas padding already subtracted by the caller)
-         * @param {number} y - destination pixel y (top-left, atlas padding already subtracted by the caller)
-         * @param {number} width - destination tile width in pixels
-         * @param {number} height - destination tile height in pixels
-         * @param {Float32Array} uv - flat atlas UV rect array, 4 floats per tile (`[u0, v0, u1, v1, ...]`)
-         * @param {number} uvOffset - index into `uv` where this glyph's 4-float UV rect starts
-         * @param {number[]} color - `[r, g, b, a]` in 0-1
-         * @param {number} opacity - multiplied into the color's alpha channel
-         * @returns {void}
-         */
-        push(x, y, width, height, uv, uvOffset, color, opacity) {
-            if (this.count >= this.capacity) {
-                this.capacity *= 2;
-                this.instances = new Float32Array(this.capacity * this.stride);
-                this.instanceBuffer.destroy();
-                const bufferUsage = globalThis.GPUBufferUsage;
-                this.instanceBuffer = this.device.createBuffer({ size: this.instances.byteLength, usage: bufferUsage.VERTEX | bufferUsage.COPY_DST });
-            }
-            const offset = this.count++ * this.stride;
-            const data = this.instances;
-            data[offset] = x; data[offset + 1] = y; data[offset + 2] = width; data[offset + 3] = height;
-            data[offset + 4] = uv[uvOffset]; data[offset + 5] = uv[uvOffset + 1]; data[offset + 6] = uv[uvOffset + 2]; data[offset + 7] = uv[uvOffset + 3];
-            data[offset + 8] = color[0]; data[offset + 9] = color[1]; data[offset + 10] = color[2]; data[offset + 11] = color[3] * opacity;
-        }
-
-        /**
-         * Upload the accumulated glyph instance batch (if any and if an atlas is
-         * bound), draw it, then end and submit the render pass opened by
-         * {@link WebGPUGlyphRenderer#begin}. The `color` uniform passed to the glyph
-         * pipeline (`[1,1,1,1]`) is an inert placeholder — `glyphFragment` reads
-         * per-instance color from the vertex buffer, not `uniforms.color`.
-         *
-         * @param {number} width - viewport width in device pixels, stored for the next frame's uniform writes
-         * @param {number} height - viewport height in device pixels, stored for the next frame's uniform writes
-         * @param {{textureKey: string, type?: "linear"|"radial", angle?: number}|null} [gradient] - active gradient applied uniformly to every glyph in the batch, or null
-         * @returns {void}
-         */
-        flush(width, height, gradient = null) {
-            if (!this.device || !this.pass) return;
-            this.width = width; this.height = height;
-            if (this.count && this.atlasTexture) {
-                this.device.queue.writeBuffer(this.instanceBuffer, 0, this.instances.subarray(0, this.count * this.stride));
-                this._gradientKey = gradient?.textureKey || "";
-                const slot = this._acquireUniformSlot();
-                this.pass.setPipeline(this.glyphPipeline);
-                this.pass.setBindGroup(0, this._bindGroup(slot, this.glyphPipeline, [1, 1, 1, 1], !!this._gradientKey));
-                this.pass.setVertexBuffer(0, this.cornerBuffer);
-                this.pass.setVertexBuffer(1, this.instanceBuffer);
-                this.pass.draw(4, this.count);
-            }
-            this.pass.end();
-            this.device.queue.submit([this.encoder.finish()]);
-            this.pass = null;
-        }
-
-        /**
-         * @returns {{vendor: string, renderer: string}} best-effort adapter description from `GPUAdapter.info` (falls back to placeholder strings if unavailable — `info` is not supported by every browser)
-         */
-        getAdapterInfo() {
-            return { vendor: "WebGPU", renderer: this.adapter?.info?.description || this.adapter?.info?.device || "available" };
-        }
-
-        /**
-         * Release every GPU resource this renderer owns (atlas texture, gradient
-         * textures, pooled uniform buffers, instance/corner/fallback buffers/textures)
-         * and the device itself. Safe to call even if `_initialize()` never completed
-         * (e.g. adapter acquisition failed) — every field it touches is initialized in
-         * the constructor.
-         *
-         * @returns {void}
-         */
-        destroy() {
-            this._destroyed = true;
-            this.atlasTexture?.destroy();
-            this.gradientSources.forEach((texture) => texture.destroy());
-            this.gradientSources.clear();
-            this.gradientViews.clear();
-            this.bindGroups.clear();
-            this._uniformSlots.forEach((slot) => slot.buffer?.destroy?.());
-            this._uniformSlots = [];
-            [this.cornerBuffer, this.instanceBuffer, this._emptyTexture].forEach((resource) => resource?.destroy?.());
-            if (this.pass) this.pass.end();
-            this.pass = null;
-            this.device?.destroy?.();
-        }
-    }
 
     /**
      * asciiam
@@ -1380,6 +497,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
 
         // Registry for user-defined named modes: asciiam.registerMode('name', fn)
         static _registry = {};
+        static _plugins = new Map();
         // A currently-running instance keeps its built atlas/wave-layer alive via its own
         // direct reference regardless of this shared cache's eviction, so a small limit
         // never forces a running instance to rebuild every frame — it only determines
@@ -1419,8 +537,23 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          */
         static _tickFrame(t) {
             asciiam._schedulerRaf = null;
-            for (const instance of asciiam._activeInstances) instance._runFrame(t);
-            asciiam._scheduleFrame();
+            try {
+                // Snapshot the set so a listener may start, stop, or destroy an
+                // instance without changing which instances own this display tick.
+                for (const instance of [...asciiam._activeInstances]) {
+                    try {
+                        instance._runFrame(t);
+                    } catch (error) {
+                        // A consumer callback belongs to one instance. Stop that
+                        // instance after the failed frame, but keep the shared clock
+                        // alive for every other surface on the page.
+                        instance.stop();
+                        instance._reportError(error, "frame");
+                    }
+                }
+            } finally {
+                asciiam._scheduleFrame();
+            }
         }
         /**
          * Registers a process-wide named cell callback usable as `mode: name` on any
@@ -1438,7 +571,62 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          * }));
          */
         static registerMode(name, fn) {
+            if (typeof name !== "string" || !name) throw new TypeError("asciiam: mode name must be a non-empty string");
+            if (typeof fn !== "function") throw new TypeError("asciiam: mode callback must be a function");
             asciiam._registry[name] = fn;
+        }
+
+        /**
+         * Installs the version-1 mode/data subset of the extension contract and
+         * returns an idempotent disposable handle.
+         *
+         * @param {{apiVersion: 1, name: string, capabilities: string[], setup(api: Object): (void|Function)}} plugin - trusted JavaScript extension
+         * @returns {{name: string, dispose(): void}} disposable registration handle
+         */
+        static use(plugin) {
+            if (!plugin || plugin.apiVersion !== 1 || typeof plugin.name !== "string" || !plugin.name || typeof plugin.setup !== "function") {
+                throw new TypeError("asciiam: plugin requires apiVersion 1, a name, and setup(api)");
+            }
+            const capabilities = Array.isArray(plugin.capabilities) ? plugin.capabilities : [];
+            if (capabilities.some((capability) => !["mode", "data"].includes(capability))) {
+                throw new TypeError("asciiam: version-1 plugins support only mode and data capabilities");
+            }
+            if (asciiam._plugins.has(plugin.name)) throw new Error(`asciiam: plugin "${plugin.name}" is already installed`);
+            const registrations = [];
+            const api = Object.freeze({
+                registerMode(name, fn) {
+                    if (!capabilities.includes("mode")) throw new Error(`asciiam: plugin "${plugin.name}" did not declare the mode capability`);
+                    if (asciiam.BUILT_IN_MODES.includes(name) || asciiam._registry[name]) throw new Error(`asciiam: mode "${name}" is already registered`);
+                    asciiam.registerMode(name, fn);
+                    registrations.push([name, fn]);
+                    return name;
+                },
+            });
+            let teardown;
+            try {
+                teardown = plugin.setup(api);
+                if (teardown !== undefined && typeof teardown !== "function") throw new TypeError("asciiam: plugin setup must return a function or undefined");
+            } catch (error) {
+                for (const [name, fn] of registrations) if (asciiam._registry[name] === fn) delete asciiam._registry[name];
+                throw error;
+            }
+            let disposed = false;
+            const handle = Object.freeze({
+                name: plugin.name,
+                dispose() {
+                    if (disposed) return;
+                    disposed = true;
+                    asciiam._plugins.delete(plugin.name);
+                    for (const [name, fn] of registrations) if (asciiam._registry[name] === fn) delete asciiam._registry[name];
+                    try {
+                        teardown?.();
+                    } catch (error) {
+                        console.error(`asciiam: plugin "${plugin.name}" disposal failed`, error);
+                    }
+                },
+            });
+            asciiam._plugins.set(plugin.name, handle);
+            return handle;
         }
 
         /**
@@ -1575,13 +763,15 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             this._gpuPreferred = opts.preferGPU !== false;
             this._desynchronized = this._gpuPreferred && opts.desynchronized !== false;
             this._rendererRequested = opts.renderer || (this._gpuPreferred ? "auto" : "canvas2d");
+            this._rendererGeneration = 0;
+            this._destroyed = false;
             if (!["auto", "webgl2", "webgpu", "canvas2d"].includes(this._rendererRequested)) {
                 throw new TypeError('asciiam: renderer must be "auto", "webgl2", "webgpu", or "canvas2d"');
             }
             if (!asciiam.isSupported()) {
                 console.warn("asciiam: canvas 2D not supported in this browser — instance is a no-op.");
                 this._disabled = true;
-                this.start = this.stop = this.destroy = this.setMode = this.setOption = this.setTarget = this.setCursor = this.triggerInteraction = this.clearImage = this.setMesh = this.clearMesh = this.clearModel =
+                this.start = this.stop = this.destroy = this.setMode = this.setOption = this.setOptions = this.setData = this.setTarget = this.setCursor = this.triggerInteraction = this.clearImage = this.setMesh = this.clearMesh = this.clearModel =
                     this.setSequence = this.playSequence = this.pauseSequence = this.stopSequence = this.clearSequence =
                     this.seekSequence = this.nextSequenceStep = this.setRenderer = this.setLayers = () => {};
                 this.getLayers = () => [];
@@ -1644,14 +834,16 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             const wantsWebGPU = this._rendererRequested === "webgpu" || (this._rendererRequested === "auto" && canUseWebGPU());
             if (wantsWebGPU) {
                 try {
-                    this._webgl = new WebGPUGlyphRenderer(this.canvas, { powerPreference: opts.powerPreference });
+                    const renderer = new WebGPUGlyphRenderer(this.canvas, { powerPreference: opts.powerPreference });
+                    const generation = ++this._rendererGeneration;
+                    this._webgl = renderer;
                     this._renderer = "webgpu";
-                    this._webgl.onDeviceLost = (reason) => this._fallbackFromWebGPU(reason);
-                    this._webgl.ready.then(() => {
-                        if (this._disabled || !["auto", "webgpu"].includes(this._rendererRequested) || !this._webgl) return;
+                    renderer.onDeviceLost = (reason) => this._fallbackFromWebGPU(reason, renderer, generation);
+                    renderer.ready.then(() => {
+                        if (!this._isCurrentRenderer(renderer, generation) || !["auto", "webgpu"].includes(this._rendererRequested)) return;
                         this._resize();
                         this._emit("rendererChange", this.getRendererInfo());
-                    }, (error) => this._fallbackFromWebGPU(error));
+                    }, (error) => this._fallbackFromWebGPU(error, renderer, generation));
                 } catch (error) {
                     this._fallbackFromWebGPU(error);
                 }
@@ -1691,7 +883,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             if (!this.ctx) {
                 console.warn("asciiam: failed to acquire 2D context — instance is a no-op.");
                 this._disabled = true;
-                this.start = this.stop = this.destroy = this.setMode = this.setOption = this.setTarget = this.setCursor = this.triggerInteraction = this.setMesh = this.clearMesh = this.clearModel =
+                this.start = this.stop = this.destroy = this.setMode = this.setOption = this.setOptions = this.setData = this.setTarget = this.setCursor = this.triggerInteraction = this.setMesh = this.clearMesh = this.clearModel =
                     this.setSequence = this.playSequence = this.pauseSequence = this.stopSequence = this.clearSequence =
                     this.seekSequence = this.nextSequenceStep = this.setRenderer = this.setLayers = () => {};
                 this.getLayers = () => [];
@@ -1868,6 +1060,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             this._visible = true;
             this._lastT = null;
             this._acc = 0;
+            this._elapsedAccumulator = 0;
             this._resizePending = false;
             this._resizeRaf = null;
             this._lastFillStyle = null;
@@ -1935,6 +1128,8 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             this._modelLoadToken = 0;
             this._modelAbortController = null;
             this._loadedModelSource = null;
+            this._data = null;
+            this._dataBuffer = null;
             this._api = {
                 col: 0,
                 row: 0,
@@ -1946,8 +1141,9 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
                 w: 0,
                 h: 0,
                 charSet: "",
+                data: null,
                 seed: (c, r) => this._seed(c, r),
-                set: (ch, o, i, b) => this._setCell(ch, o, i, b),
+                set: (ch, o, i, b, color) => this._setCell(ch, o, i, b, color),
             };
 
             this._mq = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
@@ -2014,6 +1210,9 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             }
             this._running = true;
             this._raf = true;
+            this._lastT = null;
+            this._acc = 0;
+            this._elapsedAccumulator = 0;
             asciiam._activeInstances.add(this);
             asciiam._scheduleFrame();
         }
@@ -2028,6 +1227,9 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             if (!this._running) return;
             this._running = false;
             this._raf = null;
+            this._lastT = null;
+            this._acc = 0;
+            this._elapsedAccumulator = 0;
             asciiam._activeInstances.delete(this);
             if (!asciiam._activeInstances.size && asciiam._schedulerRaf !== null) {
                 cancelAnimationFrame(asciiam._schedulerRaf);
@@ -2044,6 +1246,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          */
         destroy() {
             this._destroyed = true;
+            this._rendererGeneration++;
             this.stop();
             this._clearMorph();
             if (this._io) this._io.disconnect();
@@ -2075,6 +1278,8 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             this._modelAbortController?.abort();
             this._modelAbortController = null;
             this._loadedModelSource = null;
+            this._data = null;
+            this._dataBuffer = null;
             if (this.canvas.parentElement) this.canvas.parentElement.removeChild(this.canvas);
             this._events.clear();
         }
@@ -2096,22 +1301,27 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             if (!this._running) return;
             if (document.hidden || !this._visible) {
                 this._lastT = null;
+                this._acc = 0;
+                this._elapsedAccumulator = 0;
                 this._statsWindowStart = null;
                 return;
             }
             const hasPreviousFrame = this._lastT !== null;
-            const dt = hasPreviousFrame ? t - this._lastT : 16.7;
+            const tickDelta = hasPreviousFrame ? Math.max(0, t - this._lastT) : 16.7;
             this._lastT = t;
+            this._elapsedAccumulator += tickDelta;
 
             const measureExtendedStats = !!(this.opts.showStats && this.opts.extendedStats);
-            if (measureExtendedStats && hasPreviousFrame) this._sampleDisplayRefresh(dt);
+            if (measureExtendedStats && hasPreviousFrame) this._sampleDisplayRefresh(tickDelta);
 
             if (this.opts.targetFPS) {
-                this._acc += dt;
+                this._acc += tickDelta;
                 const frameDur = 1000 / this.opts.targetFPS;
                 if (this._acc < frameDur) return;
                 this._acc %= frameDur;
             }
+            const dt = this._elapsedAccumulator;
+            this._elapsedAccumulator = 0;
 
             const measureFrameWork = measureExtendedStats || this.opts.autoQuality;
             const frameWorkStart = measureFrameWork && globalThis.performance?.now
@@ -2287,6 +1497,8 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             // visible frame when selected on a long-running instance.
             this._time = 0;
             this._lastT = null;
+            this._acc = 0;
+            this._elapsedAccumulator = 0;
             if (mode === "matrix") this._initMatrix();
             if (mode === "snow") this._initSnow();
             if (mode === "sparkle") this._initSparkle();
@@ -2308,6 +1520,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          * @returns {void}
          */
         setOption(key, value) {
+            value = this._normalizeOptionValue(key, value);
             if (key === "layers") {
                 this.setLayers(value);
                 return;
@@ -2318,33 +1531,53 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             }
             if (key === "quality") {
                 const quality = asciiam.QUALITY[value];
-                if (!quality) return;
                 this.opts.quality = value;
                 Object.assign(this.opts, quality);
-                this._buildFontCache();
-                this._resize();
+                if (this._batchingOptions) {
+                    this._batchNeedsFont = true;
+                    this._batchNeedsResize = true;
+                } else {
+                    this._buildFontCache();
+                    this._resize();
+                }
+                return;
+            }
+            if (key === "renderer") {
+                this.setRenderer(value);
                 return;
             }
             this.opts[key] = value;
             if (key === "charSet" && !value) this.opts.charSet = asciiam.CHARACTER_SETS.asciiExtended;
             if (key === "extendedStats" && !value) this._extendedStats = null;
             if (key === "fontSize" || key === "density" || key === "resolutionScale") {
-                this._buildFontCache();
-                this._resize();
+                if (this._batchingOptions) {
+                    this._batchNeedsFont = true;
+                    this._batchNeedsResize = true;
+                } else {
+                    this._buildFontCache();
+                    this._resize();
+                }
             }
             if (key === "fontFamily") {
-                this._buildFontCache();
-                this._resize();
+                if (this._batchingOptions) {
+                    this._batchNeedsFont = true;
+                    this._batchNeedsResize = true;
+                } else {
+                    this._buildFontCache();
+                    this._resize();
+                }
             }
             if (key === "fontLevels") {
-                this._buildFontCache();
+                if (this._batchingOptions) this._batchNeedsFont = true;
+                else this._buildFontCache();
             }
             if (key === "color" || key === "charSet" || key === "useGlyphAtlas") {
                 this._activeGlyphAtlas = null;
                 this._waveBaseLayer = null;
             }
             if (key === "maxDPR") {
-                this._resize();
+                if (this._batchingOptions) this._batchNeedsResize = true;
+                else this._resize();
             }
             if (key === "gradient") {
                 this._gradientKey = null;
@@ -2424,6 +1657,119 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
         }
 
         /**
+         * Validates and normalizes public option values before state is mutated.
+         * Unknown extension keys remain supported and pass through unchanged.
+         *
+         * @private
+         * @param {string} key - option name
+         * @param {*} value - proposed value
+         * @returns {*} normalized value
+         */
+        _normalizeOptionValue(key, value) {
+            if (typeof key !== "string" || !key) throw new TypeError("asciiam: option key must be a non-empty string");
+            const finitePositive = new Set(["fontSize", "density", "maxDPR", "fontLevels", "alphaLevels", "imageFrameRate", "interactionRadius", "interactionDuration", "typewriterDuration", "meshMaxVertices", "meshMaxPrimitives"]);
+            const finiteNonNegative = new Set(["speed", "edgeFade", "trail", "snowDensity", "sparkleDensity", "fireDensity", "starfieldDensity", "orbitDensity", "glitchIntensity"]);
+            if (finitePositive.has(key) && (!Number.isFinite(value) || value <= 0)) {
+                throw new RangeError(`asciiam: ${key} must be a finite number greater than zero`);
+            }
+            if (finiteNonNegative.has(key) && (!Number.isFinite(value) || value < 0)) {
+                throw new RangeError(`asciiam: ${key} must be a finite non-negative number`);
+            }
+            if (key === "resolutionScale") {
+                if (!Number.isFinite(value)) throw new RangeError("asciiam: resolutionScale must be finite");
+                return Math.max(0.5, Math.min(2, value));
+            }
+            if (key === "targetFPS") {
+                if (value === null) return null;
+                if (!Number.isFinite(value) || value <= 0) throw new RangeError("asciiam: targetFPS must be null or a finite number greater than zero");
+            }
+            if (key === "quality" && !asciiam.QUALITY[value]) throw new TypeError(`asciiam: unknown quality "${value}"`);
+            if (key === "renderer" && !["auto", "webgl2", "webgpu", "canvas2d"].includes(value)) {
+                throw new TypeError('asciiam: renderer must be "auto", "webgl2", "webgpu", or "canvas2d"');
+            }
+            if (key === "mode" && (typeof value !== "string" || !value)) throw new TypeError("asciiam: mode must be a non-empty string");
+            if (key === "customCell" && value !== null && typeof value !== "function") throw new TypeError("asciiam: customCell must be a function or null");
+            if ((key === "charSet" || key === "imageChars") && typeof value !== "string") throw new TypeError(`asciiam: ${key} must be a string`);
+            if (key === "layers") this._validateLayers(value);
+            if ((key === "color" || key === "background" || key === "trailColor" || key === "fontFamily") && typeof value !== "string") {
+                throw new TypeError(`asciiam: ${key} must be a string`);
+            }
+            return value;
+        }
+
+        /** Validate a layer update before replacing its prior owned media. */
+        _validateLayers(layers) {
+            if (layers === null || Array.isArray(layers) && layers.length === 0) return;
+            if (!Array.isArray(layers)) throw new TypeError("asciiam: layers must be an array or null");
+            for (const layer of layers) {
+                if (!layer || typeof layer !== "object" || Array.isArray(layer)) throw new TypeError("asciiam: each layer must be an object");
+                if (layer.mode !== undefined && (typeof layer.mode !== "string" || !layer.mode)) throw new TypeError("asciiam: layer mode must be a non-empty string");
+                if (layer.opacity !== undefined && !Number.isFinite(layer.opacity)) throw new RangeError("asciiam: layer opacity must be finite");
+                if (layer.blendMode !== undefined && typeof layer.blendMode !== "string") throw new TypeError("asciiam: layer blendMode must be a string");
+                if (layer.options !== undefined && layer.options !== null) {
+                    if (typeof layer.options !== "object" || Array.isArray(layer.options)) throw new TypeError("asciiam: layer options must be an object");
+                    for (const [key, value] of Object.entries(layer.options)) {
+                        if (key === "layers") throw new TypeError("asciiam: nested layers are not supported");
+                        if (key !== "mode") this._normalizeOptionValue(key, value);
+                    }
+                }
+            }
+        }
+
+        /**
+         * Applies a partial option object. Supported update validation completes before
+         * mutation, quality is applied first, and explicit fields override its tier.
+         * Geometry-dependent work is coalesced into one font rebuild and one resize.
+         *
+         * @param {Object} partial - option values to apply
+         * @returns {this} this instance
+         */
+        setOptions(partial) {
+            if (!partial || typeof partial !== "object" || Array.isArray(partial)) throw new TypeError("asciiam: setOptions expects an object");
+            const entries = Object.entries(partial).map(([key, value]) => [key, this._normalizeOptionValue(key, value)]);
+            entries.sort(([a], [b]) => (a === "quality" ? -1 : b === "quality" ? 1 : 0));
+            this._batchingOptions = true;
+            this._batchNeedsFont = false;
+            this._batchNeedsResize = false;
+            try {
+                for (const [key, value] of entries) this.setOption(key, value);
+            } finally {
+                this._batchingOptions = false;
+            }
+            if (this._batchNeedsFont) this._buildFontCache();
+            if (this._batchNeedsResize) this._resize();
+            this._batchNeedsFont = false;
+            this._batchNeedsResize = false;
+            return this;
+        }
+
+        /**
+         * Publishes a finite numeric snapshot for custom or registered modes. The
+         * reusable internal buffer prevents an asynchronous producer from mutating a
+         * frame halfway through its cell pass.
+         *
+         * @param {ArrayLike<number>|null} values - numeric field or null to clear it
+         * @returns {this} this instance
+         */
+        setData(values) {
+            if (values === null) {
+                this._data = null;
+                return this;
+            }
+            if (typeof values !== "object" || !Number.isSafeInteger(values.length) || values.length < 0) {
+                throw new TypeError("asciiam: setData expects an array-like numeric value or null");
+            }
+            for (let index = 0; index < values.length; index++) {
+                const value = Number(values[index]);
+                if (!Number.isFinite(value)) throw new TypeError(`asciiam: data value ${index} must be finite`);
+            }
+            if (!this._dataBuffer || this._dataBuffer.length !== values.length) this._dataBuffer = new Float32Array(values.length);
+            for (let index = 0; index < values.length; index++) this._dataBuffer[index] = Number(values[index]);
+            this._data = this._dataBuffer;
+            return this;
+        }
+
+        /**
          * Sets an array of layer configurations to composite in order during frame
          * rendering — each layer can run its own mode, opacity, blend mode, and
          * (independent of the instance's shared image/mesh) its own image or 3D model
@@ -2443,6 +1789,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          * @returns {asciiam} `this`, for chaining
          */
         setLayers(layers) {
+            this._validateLayers(layers);
             this._layers = this._normalizeLayers(layers);
             this.opts.layers = this._layers;
             this._loadLayerMedia();
@@ -3279,6 +2626,9 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             }
 
             const oldCanvas = this.canvas;
+            // Invalidate every pending callback before releasing its resources or
+            // publishing a new renderer attempt.
+            this._rendererGeneration++;
             const nextCanvas = document.createElement("canvas");
             nextCanvas.style.cssText = oldCanvas.style.cssText;
             nextCanvas.setAttribute("aria-hidden", "true");
@@ -3296,14 +2646,16 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             if (wantsWebGPU) {
                 this._renderer = "webgpu";
                 try {
-                    this._webgl = new WebGPUGlyphRenderer(nextCanvas, { powerPreference: this.opts.powerPreference });
-                    this._webgl.onDeviceLost = (reason) => this._fallbackFromWebGPU(reason);
-                    this._webgl.ready.then(() => {
-                        if (["auto", "webgpu"].includes(this._rendererRequested) && this._webgl) {
+                    const webgpuRenderer = new WebGPUGlyphRenderer(nextCanvas, { powerPreference: this.opts.powerPreference });
+                    const generation = ++this._rendererGeneration;
+                    this._webgl = webgpuRenderer;
+                    webgpuRenderer.onDeviceLost = (reason) => this._fallbackFromWebGPU(reason, webgpuRenderer, generation);
+                    webgpuRenderer.ready.then(() => {
+                        if (this._isCurrentRenderer(webgpuRenderer, generation) && ["auto", "webgpu"].includes(this._rendererRequested)) {
                             this._resize();
                             this._emit("rendererChange", this.getRendererInfo());
                         }
-                    }, (error) => this._fallbackFromWebGPU(error));
+                    }, (error) => this._fallbackFromWebGPU(error, webgpuRenderer, generation));
                 } catch (error) {
                     this._fallbackFromWebGPU(error);
                 }
@@ -3360,10 +2712,15 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          * @returns {void}
          * @fires asciiam#rendererFallback
          */
-        _fallbackFromWebGPU(reason) {
-            if (this._disabled || this._renderer !== "webgpu") return;
+        _isCurrentRenderer(renderer, generation) {
+            return !this._disabled && !this._destroyed && this._webgl === renderer && this._rendererGeneration === generation;
+        }
+
+        _fallbackFromWebGPU(reason, renderer = this._webgl, generation = this._rendererGeneration) {
+            if (!this._isCurrentRenderer(renderer, generation) || this._renderer !== "webgpu") return;
             if (reason) console.warn("asciiam: WebGPU initialization failed; using Canvas 2D.", reason);
-            if (this._webgl) this._webgl.destroy();
+            this._rendererGeneration++;
+            if (renderer) renderer.destroy();
             this._webgl = null;
             this._replacePresentationCanvas();
             try {
@@ -4324,7 +3681,43 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
         _emit(event, detail) {
             const listeners = this._events.get(event);
             if (!listeners) return;
-            [...listeners].forEach((listener) => listener(detail, this));
+            for (const listener of [...listeners]) {
+                try {
+                    listener(detail, this);
+                } catch (error) {
+                    if (event === "error") {
+                        console.error("asciiam: error listener failed", error);
+                    } else {
+                        this._reportError(error, "event-listener", { event });
+                    }
+                }
+            }
+        }
+
+        /**
+         * Reports a contained consumer/runtime failure without recursively routing a
+         * failing error listener back through the event system.
+         *
+         * @private
+         * @param {*} error - original thrown value
+         * @param {string} phase - operation that failed
+         * @param {Object} [context] - optional phase-specific metadata
+         * @returns {void}
+         */
+        _reportError(error, phase, context = {}) {
+            const detail = { error, phase, ...context };
+            const listeners = this._events?.get("error");
+            if (!listeners?.size) {
+                console.error(`asciiam: ${phase} failed`, error);
+                return;
+            }
+            for (const listener of [...listeners]) {
+                try {
+                    listener(detail, this);
+                } catch (listenerError) {
+                    console.error("asciiam: error listener failed", listenerError);
+                }
+            }
         }
 
         // ---- lifecycle ----
@@ -4342,14 +3735,22 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
                 this._io = new IntersectionObserver(
                     (entries) => {
                         this._visible = entries[0].isIntersecting;
-                        if (this._visible) this._lastT = null;
+                        if (this._visible) {
+                            this._lastT = null;
+                            this._acc = 0;
+                            this._elapsedAccumulator = 0;
+                        }
                     },
                     { threshold: 0 },
                 );
                 this._io.observe(this.canvas);
             }
             this._onVisChange = () => {
-                if (!document.hidden) this._lastT = null;
+                if (!document.hidden) {
+                    this._lastT = null;
+                    this._acc = 0;
+                    this._elapsedAccumulator = 0;
+                }
             };
             document.addEventListener("visibilitychange", this._onVisChange);
 
@@ -5494,54 +4895,59 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             if (this._layers && this._layers.length > 0) {
                 const origMode = this.opts.mode;
                 let totalDrawn = 0;
-                for (let i = 0; i < this._layers.length; i++) {
-                    const layer = this._layers[i];
-                    ctx.save();
-                    ctx.globalAlpha = layer.opacity ?? 1;
-                    if (layer.blendMode) ctx.globalCompositeOperation = layer.blendMode;
+                try {
+                    for (let i = 0; i < this._layers.length; i++) {
+                        const layer = this._layers[i];
+                        ctx.save();
+                        const restoreKeys = this._applyLayerOptions(layer);
+                        try {
+                            ctx.globalAlpha = layer.opacity ?? 1;
+                            if (layer.blendMode) ctx.globalCompositeOperation = layer.blendMode;
+                            this._applyLayerMedia(layer);
+                            this.opts.mode = layer.mode;
+                            this._prepareModeFrame();
+                            ctx.textBaseline = "alphabetic";
+                            this._lastFillStyle = null;
+                            this._lastFont = null;
+                            this._lastAlpha = -1;
 
-                    const restoreKeys = this._applyLayerOptions(layer);
-                    this._applyLayerMedia(layer);
-                    this.opts.mode = layer.mode;
-                    this._prepareModeFrame();
-                    ctx.textBaseline = "alphabetic";
-                    this._lastFillStyle = null;
-                    this._lastFont = null;
-                    this._lastAlpha = -1;
+                            this._pulseFactor = this.opts.pulse
+                                ? Math.max(0, 1 + this.opts.pulse.amplitude * Math.sin(this._time * (this.opts.pulse.speed ?? 1)))
+                                : 1;
+                            this._updateAnimatedColor();
 
-                    this._pulseFactor = this.opts.pulse
-                        ? Math.max(0, 1 + this.opts.pulse.amplitude * Math.sin(this._time * (this.opts.pulse.speed ?? 1)))
-                        : 1;
-                    this._updateAnimatedColor();
+                            const globalGradient = this.opts.gradient && !this.opts.colorFromImage ? this._getGradient() : null;
+                            this._activeGlyphAtlas = this._getGlyphAtlas();
+                            const waveBase = layer.mode === "wave" ? this._getWaveBaseLayer() : null;
+                            if (waveBase) {
+                                ctx.drawImage(waveBase.canvas, 0, 0, waveBase.canvas.width, waveBase.canvas.height, 0, 0, this.w, this.h);
+                            }
+                            this._drawFillStyle = globalGradient;
+                            let drawn = 0;
 
-                    const globalGradient = this.opts.gradient && !this.opts.colorFromImage ? this._getGradient() : null;
-                    this._activeGlyphAtlas = this._getGlyphAtlas();
-                    const waveBase = layer.mode === "wave" ? this._getWaveBaseLayer() : null;
-                    if (waveBase) {
-                        ctx.drawImage(waveBase.canvas, 0, 0, waveBase.canvas.width, waveBase.canvas.height, 0, 0, this.w, this.h);
+                            if (layer.mode === "mesh") {
+                                drawn = this._drawMesh(globalGradient);
+                            } else if (waveBase) {
+                                drawn = this._drawCachedHorizontalWave(waveBase, globalGradient);
+                            } else if (SPARSE_MODES.has(layer.mode)) {
+                                if (this._imageGrid) drawn += this._drawImageSourceBase(globalGradient);
+                                drawn += this._drawSparse(dt, globalGradient);
+                            } else {
+                                drawn = this._drawDense(globalGradient);
+                            }
+                            totalDrawn += drawn;
+                        } finally {
+                            this._restoreLayerOptions(restoreKeys);
+                            this._restoreLayerMedia();
+                            ctx.restore();
+                        }
                     }
-                    this._drawFillStyle = globalGradient;
-                    let drawn = 0;
-
-                    if (layer.mode === "mesh") {
-                        drawn = this._drawMesh(globalGradient);
-                    } else if (waveBase) {
-                        drawn = this._drawCachedHorizontalWave(waveBase, globalGradient);
-                    } else if (SPARSE_MODES.has(layer.mode)) {
-                        if (this._imageGrid) drawn += this._drawImageSourceBase(globalGradient);
-                        drawn += this._drawSparse(dt, globalGradient);
-                    } else {
-                        drawn = this._drawDense(globalGradient);
-                    }
-                    totalDrawn += drawn;
-                    this._restoreLayerOptions(restoreKeys);
-                    this._restoreLayerMedia();
-                    ctx.restore();
+                } finally {
+                    this.opts.mode = origMode;
                 }
                 if (this.opts.backdrop?.enabled && this.opts.backdrop.placement === "over") this._drawCanvasBackdrop();
                 ctx.globalAlpha = 1;
                 ctx.globalCompositeOperation = "source-over";
-                this.opts.mode = origMode;
                 this._lastDrawnCount = totalDrawn;
                 return;
             }
@@ -5677,37 +5083,43 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             if (this._layers && this._layers.length > 0) {
                 const origMode = this.opts.mode;
                 let totalDrawn = 0;
-                for (let i = 0; i < this._layers.length; i++) {
-                    const layer = this._layers[i];
-                    const restoreKeys = this._applyLayerOptions(layer);
-                    this._applyLayerMedia(layer);
-                    this.opts.mode = layer.mode;
-                    this._prepareModeFrame();
-                    this._pulseFactor = this.opts.pulse
-                        ? Math.max(0, 1 + this.opts.pulse.amplitude * Math.sin(this._time * (this.opts.pulse.speed ?? 1)))
-                        : 1;
-                    this._updateAnimatedColor();
-                    const atlas = this._getWebGLAtlas();
-                    this._webgl.setAtlas(atlas.canvas, atlas.key);
-                    this._activeWebGLAtlas = atlas;
+                try {
+                    for (let i = 0; i < this._layers.length; i++) {
+                        const layer = this._layers[i];
+                        const restoreKeys = this._applyLayerOptions(layer);
+                        try {
+                            this._applyLayerMedia(layer);
+                            this.opts.mode = layer.mode;
+                            this._prepareModeFrame();
+                            this._pulseFactor = this.opts.pulse
+                                ? Math.max(0, 1 + this.opts.pulse.amplitude * Math.sin(this._time * (this.opts.pulse.speed ?? 1)))
+                                : 1;
+                            this._updateAnimatedColor();
+                            const atlas = this._getWebGLAtlas();
+                            this._webgl.setAtlas(atlas.canvas, atlas.key);
+                            this._activeWebGLAtlas = atlas;
 
-                    this._webglGradient = this.opts.gradient && !this.opts.colorFromImage ? this._prepareWebGLGradient(this.opts.gradient) : null;
-                    let drawn = 0;
-                    if (layer.mode === "mesh") {
-                        drawn = this._drawMesh(null);
-                    } else if (SPARSE_MODES.has(layer.mode)) {
-                        if (this._imageGrid) drawn += this._drawImageSourceBase(null);
-                        drawn += this._drawSparse(dt, null);
-                    } else {
-                        drawn = this._drawDense(null);
+                            this._webglGradient = this.opts.gradient && !this.opts.colorFromImage ? this._prepareWebGLGradient(this.opts.gradient) : null;
+                            let drawn = 0;
+                            if (layer.mode === "mesh") {
+                                drawn = this._drawMesh(null);
+                            } else if (SPARSE_MODES.has(layer.mode)) {
+                                if (this._imageGrid) drawn += this._drawImageSourceBase(null);
+                                drawn += this._drawSparse(dt, null);
+                            } else {
+                                drawn = this._drawDense(null);
+                            }
+                            totalDrawn += drawn;
+                        } finally {
+                            this._restoreLayerOptions(restoreKeys);
+                            this._restoreLayerMedia();
+                        }
                     }
-                    totalDrawn += drawn;
-                    this._restoreLayerOptions(restoreKeys);
-                    this._restoreLayerMedia();
+                } finally {
+                    this.opts.mode = origMode;
                 }
                 this._webgl.flush(this.w, this.h, this._webglGradient);
                 if (this.opts.backdrop?.enabled && this.opts.backdrop.placement === "over") this._drawWebGLBackdrop();
-                this.opts.mode = origMode;
                 this._lastDrawnCount = totalDrawn;
                 this._activeWebGLAtlas = null;
                 this._webglGradient = null;
@@ -6728,11 +6140,18 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             api.w = this.w;
             api.h = this.h;
             api.charSet = this.opts.charSet;
+            api.data = this._data;
             const result = fn.call(this, api);
             if (!result) return null;
             // allow either the pooled-cell pattern (api.set(...)) or a plain object return
             if (result === this._cell) return result;
-            return this._setCell(result.char, result.opacity, result.intensity || 0, !!result.bold);
+            return this._setCell(
+                typeof result.char === "string" ? result.char : " ",
+                Number.isFinite(result.opacity) ? result.opacity : 1,
+                Number.isFinite(result.intensity) ? result.intensity : 0,
+                !!result.bold,
+                typeof result.color === "string" ? result.color : null,
+            );
         }
 
         /**
@@ -6746,14 +6165,15 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
          * @param {number} opacity - cell opacity, typically `[0, 1]`
          * @param {number} intensity - normalized brightness/peak value, `[0, 1]`, quantized into `level`
          * @param {boolean} bold - whether to use the bold font variant
+         * @param {string|null} [color=null] - optional per-cell CSS color
          * @returns {{char: string, opacity: number, level: number, bold: boolean, color: null}} the shared pooled cell object
          */
-        _setCell(char, opacity, intensity, bold) {
+        _setCell(char, opacity, intensity, bold, color = null) {
             const c = this._cell;
             c.char = char;
             c.opacity = opacity;
             c.bold = bold;
-            c.color = null;
+            c.color = color;
             c.level = Math.max(0, Math.min(this.opts.fontLevels - 1, Math.round(intensity * (this.opts.fontLevels - 1))));
             return c;
         }
@@ -7454,27 +6874,33 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
 
             const title = this.opts.chartTitle;
             if (title && row === 0) {
-                const startCol = Math.max(0, Math.floor((cols - title.length) / 2));
+                const visibleTitle = title.length > cols ? title.slice(0, Math.max(0, cols - 1)) : title;
+                const startCol = Math.max(0, Math.floor((cols - visibleTitle.length) / 2));
                 const charIdx = col - startCol;
-                if (charIdx >= 0 && charIdx < title.length) {
-                    return this._setCell(title[charIdx], this.opts.maxOpacity, 1, true, this.opts.color);
+                if (charIdx >= 0 && charIdx < visibleTitle.length) {
+                    return this._setCell(visibleTitle[charIdx], this.opts.maxOpacity, 1, true, this.opts.color);
                 }
             }
 
             const showAxes = this.opts.chartShowAxes !== false;
-            const showLegend = this.opts.chartShowLegend !== false && labels.length > 0;
+            // Labels consume logical cells rather than CSS pixels, so derive their
+            // margins from the current grid after every quality/resolution change.
+            // Tiny grids retain the plot and axes and omit secondary legend text.
+            const showLegend = this.opts.chartShowLegend !== false && labels.length > 0 && rows >= 6 && cols >= 8;
             const marginRowTop = title ? 2 : 1;
             const legendRows = showLegend && type !== "donut" ? 1 : 0;
             const marginRowBottom = (showAxes ? 2 : 1) + legendRows;
             const usableRows = Math.max(1, rows - marginRowTop - marginRowBottom);
-            const axisCol = 3;
-            const axisColEnd = cols - 2;
-            const usableCols = Math.max(1, axisColEnd - axisCol - 1);
-            const axisRow = rows - marginRowBottom;
-
             const scaleMin = this.opts.chartScaleMin ?? 0;
             const scaleMax = this.opts.chartScaleMax ?? Math.max(1, ...values);
             const scaleRange = Math.max(1, scaleMax - scaleMin);
+            const maxScaleLabel = String(Math.round(scaleMax));
+            const midScaleLabel = String(Math.round(scaleMin + scaleRange / 2));
+            const desiredGutter = Math.min(8, Math.max(2, maxScaleLabel.length, midScaleLabel.length)) + 1;
+            const axisCol = Math.min(desiredGutter, Math.max(1, Math.floor(cols * 0.25)));
+            const axisColEnd = Math.max(axisCol + 1, cols - 2);
+            const usableCols = Math.max(1, axisColEnd - axisCol - 1);
+            const axisRow = rows - marginRowBottom;
 
             const palette = Array.isArray(this.opts.chartColors) ? this.opts.chartColors : null;
             const getColor = (idx) => (itemColors[idx]) || (palette && palette[idx % palette.length]) || this.opts.color;
@@ -7488,8 +6914,8 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
             };
 
             if (showAxes && type !== "donut" && col < axisCol) {
-                const maxLabel = String(Math.round(scaleMax)).slice(0, 2);
-                const midLabel = String(Math.round(scaleMin + scaleRange / 2)).slice(0, 2);
+                const maxLabel = maxScaleLabel.slice(-axisCol);
+                const midLabel = midScaleLabel.slice(-axisCol);
                 const midRow = Math.floor(marginRowTop + usableRows / 2);
                 if (row === marginRowTop) {
                     const charIdx = col - (axisCol - maxLabel.length);
@@ -7747,7 +7173,7 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
                     refreshInterval: 0,
                     frameWorkAccum: 0,
                     frameWorkSamples: 0,
-                    frameWorkMs: 0,
+                    frameWorkMs: null,
                     frameHistory: new Float32Array(STATS_HISTORY_LENGTH),
                     occupancyHistory: new Float32Array(STATS_HISTORY_LENGTH),
                     historyCount: 0,
@@ -7886,11 +7312,11 @@ import { loadGltf, registerGltfDecoder, getGltfDecoders } from "./gltf.js";
                 this._fps = Math.round((this._frames * 1000) / elapsed);
                 this._frames = 0;
                 this._statsWindowStart = timestamp;
+                const cells = this.cols * this.rows;
+                const occupancy = cells ? Math.min(1, this._lastDrawnCount / cells) : 0;
+                if (this.opts.extendedStats) this._pushExtendedStats(occupancy);
                 if (this._statsEl) {
-                    const cells = this.cols * this.rows;
-                    const occupancy = cells ? Math.min(1, this._lastDrawnCount / cells) : 0;
                     if (this.opts.extendedStats) {
-                        this._pushExtendedStats(occupancy);
                         this._statsEl.textContent = this._formatExtendedStats(this.getStats());
                     } else {
                         this._statsEl.textContent = `${this._fps} fps · ${this.cols}×${this.rows} cells · ${this._lastDrawnCount} drawn`;

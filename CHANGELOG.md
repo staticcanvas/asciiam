@@ -1,5 +1,13 @@
 ﻿# **CHANGELOG**
 
+## Unreleased
+
+- Repositioned Asciiam as a programmable ASCII graphics and animation engine; added integration and multipurpose graphics recipes without claiming cross-device performance certification.
+- Corrected elapsed-time progression across FPS caps, isolated per-instance and listener failures, and made asynchronous renderer switching/disposal safer.
+- Added typed customization and runtime option validation, a small mode/data extension boundary, and public-layer Web Utility serialization.
+- Extracted renderer classes, added browser benchmark tooling and diagnostics, and recorded headless runner-validation limits in `architecture/performance-baseline-2026-09-14.md`.
+- No release version was changed; remaining acceptance work is tracked under AA-01–AA-08 in `devtracker-pending.md`.
+
 ## [0.3.0] - 2026-08-13
 
 ### Feature Additions

@@ -88,6 +88,26 @@ describe('demo toolbar quality-of-life controls', () => {
     expect(document.getElementById('presetDirtyIndicator').textContent).toBe('Docs example');
   });
 
+  it('round-trips serializable layers without leaking private media state or executable callbacks', () => {
+    const options = {
+      mode: 'wave',
+      customCell: 'never evaluate me',
+      layers: [
+        { mode: 'wave', opacity: 0.6, options: { color: '#26fcdd', customCell: 'also never evaluate me' } },
+        { mode: 'sparkle', blendMode: 'screen', opacity: 0.4, options: { speed: 0.5 } },
+      ],
+    };
+    const encoded = Buffer.from(JSON.stringify(options), 'utf8').toString('base64url');
+    activeDom = createDemo([], `https://demo.test/webutil/?config=${encodeURIComponent(encoded)}`);
+    const { document } = activeDom.window;
+    const generated = document.getElementById('usageCodePopover').textContent;
+    expect(generated).toContain('"layers"');
+    expect(generated).toContain('"color": "#26fcdd"');
+    expect(generated).not.toContain('never evaluate me');
+    expect(generated).not.toContain('_imageGrid');
+    expect(generated).not.toContain('_optionKeys');
+  });
+
   it('does not crash on a saved/shared config with non-numeric option values', () => {
     // Regression test for a real bug: syncControlsFromOpts() called `anim.opts.speed.toFixed(1)`
     // (and the same pattern for edgeFade/trail/imageScale/imageScaleX/imageScaleY/pulse.amplitude)

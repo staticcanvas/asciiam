@@ -60,48 +60,73 @@ Use `asciiam.registerMode()` for a named mode shared by instances. Use `customCe
 asciiam.registerMode('diagonalBands', (cell) => {
   const phase = (cell.col + cell.row) * 0.25 - cell.time * 2;
   const intensity = (Math.sin(phase) + 1) / 2;
-  return cell.set('#', intensity, intensity, intensity > 0.8);
+  const color = cell.col < cell.cols / 2 ? '#26fcdd' : '#fcad26';
+  return cell.set('#', intensity, intensity, intensity > 0.8, color);
 });
 ```
 
 Registered names are process-global. Choose names that will not collide with built-in or third-party modes.
+The callback API and returned cell are reused between cells. Treat either as borrowed data:
+copy scalar fields before retaining a value and do not mutate it asynchronously. A plain
+result may contain `char`, `opacity`, `intensity`, `bold`, and `color`. Omitted opacity
+defaults to `1`, omitted intensity to `0`, and omitted color to the configured field color.
 
-## Capability-scoped plugins (planned)
-
-An extension API is planned for integrations such as media adapters, audio
-visualizers, renderer experiments, and custom modes. Plugins should receive an
-explicit capability object rather than the application, DOM, or global asciiam
-instance. A capability is granted by the host and can be omitted or revoked:
+Use `setOptions()` when one application action changes several values. It runs supported
+update validators on the complete input before mutation, applies a quality tier first, lets
+explicit values override that tier, and coalesces font/grid rebuilds. Nested media/chart
+objects retain their focused setter contracts and are not yet fully rollback-safe.
 
 ```js
-// Planned shape; not a current API.
-const plugin = await asciiam.plugins.load(visualizerPlugin, {
-  capabilities: ['registerMode', 'readAudioAnalysis']
+animation.setOptions({
+  quality: 'performance',
+  density: 1.15,
+  targetFPS: 30
 });
-
-await plugin.dispose();
 ```
 
-The host should define a versioned contract covering plugin identity, compatible
-asciiam versions, configuration schema, registration, events, and disposal. Each
-plugin must be able to release listeners, animation work, object URLs, decoded
-media, audio nodes, and renderer resources through an idempotent lifecycle:
-`install -> activate -> deactivate -> dispose`. Failed activation or disposal
-must not stop unrelated instances.
+An instance-level `error` event reports contained callback or subscriber failures. A custom
+mode failure stops its instance so it cannot produce an error every frame; other instances
+continue on the shared scheduler. Correct the callback and call `start()` to resume.
 
-Capabilities should be narrow and purpose-specific. For example, a visualizer may
-receive aggregate frequency bins but not microphone `MediaStream` tracks,
-network access, arbitrary DOM access, or filesystem access. Plugins are ordinary
-JavaScript and therefore trusted code unless a future worker or iframe sandbox is
-explicitly selected; capability names are an API boundary, not a security sandbox
-by themselves. Hosts should validate manifests, isolate failures, require user
-consent for media and audio capabilities, and make plugin removal/revocation
-observable to the application.
+```js
+animation.on('error', ({ error, phase, event }) => {
+  console.error(phase, event, error);
+});
+```
 
-Plugins that need a canvas or WebGPU/WebGL resource should use host-provided
-handles and cleanup callbacks. They should not assume a particular renderer is
-available: feature detection and the host's renderer fallback policy remain in
-control of the application.
+## Capability-scoped mode/data plugins
+
+`asciiam.use()` installs the version-1 mode/data subset. It accepts trusted JavaScript,
+rejects unsupported versions/capabilities and duplicate plugin or mode names, rolls back
+partial registrations when setup fails, and returns an idempotent disposable handle.
+
+```js
+const handle = asciiam.use({
+  apiVersion: 1,
+  name: 'example.signal-bars',
+  capabilities: ['mode', 'data'],
+  setup(api) {
+    api.registerMode('signalBars', (cell) => {
+      const value = cell.data?.[cell.col] ?? 0;
+      return cell.set('█', value, value, false, '#26fcdd');
+    });
+    return () => releasePluginOwnedSetupResources();
+  }
+});
+
+animation.setData(new Float32Array([0.2, 0.5, 0.9]));
+handle.dispose();
+```
+
+Plugin setup/disposal is process-wide; instance lifetime remains owned by the application.
+Every `setData()` call validates and copies the supplied finite numeric array into an
+instance-owned reusable snapshot. Producers can therefore reuse their input after the call.
+The snapshot is read-only by contract and exposed to each custom cell as `cell.data`.
+
+Capabilities restrict API exposure but are not a security sandbox. Version 1 intentionally
+does not expose media, audio, renderer, toolbar, exporter, DOM, network, or permission APIs.
+Applications own those concerns and pass normalized samples into an instance. See
+[programmable graphics recipes]({{< relref "/guides/programmable-graphics" >}}).
 
 ## Integration flow
 
@@ -126,5 +151,9 @@ flowchart TD
 | `destroy()` | instance | Releases instance-owned resources and listeners. |
 | `setTarget(target)` | application | Moves the presentation surface to another container. |
 | `on(event, listener)` | application | Subscribes and returns an unsubscribe function. |
+| `setOptions(partial)` | application | Validates a batch, applies explicit overrides, and coalesces geometry work. |
+| `setData(values)` | instance | Validates and snapshots a finite numeric data field for custom modes. |
 | `registerMode(name, callback)` | process | Registers a named dense-cell callback. |
+| `asciiam.use(plugin)` | process | Installs an API-v1 mode/data plugin and returns a disposable handle. |
+| `error` | instance event | Reports a contained frame or listener failure with `error`, `phase`, and optional `event`. |
 | `respectReducedMotion` | option | Defaults to `true`; renders a static frame for reduced motion. |

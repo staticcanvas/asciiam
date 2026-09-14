@@ -1,10 +1,12 @@
-![asciiam — ASCII Background Animator](branding/asciiam-banner.svg)
+![asciiam — A programmable ASCII graphics and animation engine](branding/asciiam-banner.svg)
 
 [![GitLab license](https://img.shields.io/gitlab/license/staticcanvas/asciiam?style=flat-square&logo=gitlab&labelColor=%231c1c1c&color=%23005fff&logoColor=%2300afff)](https://gitlab.com/staticcanvas/asciiam) [![GitLab pipeline](https://img.shields.io/gitlab/pipeline-status/staticcanvas/asciiam?style=flat-square&logo=gitlab&labelColor=%231c1c1c&color=%23005fff&logoColor=%2300afff)](https://gitlab.com/staticcanvas/asciiam/-/pipelines) [![GitLab issues](https://img.shields.io/gitlab/issues/open/staticcanvas/asciiam?style=flat-square&logo=gitlab&labelColor=%231c1c1c&color=%23005fff&logoColor=%2300afff)](https://gitlab.com/staticcanvas/asciiam/-/issues)
 
 ## Purpose
 
-A dependency-free, efficient HTML5 Canvas, WebGL2, and WebGPU animation engine for procedural ASCII backgrounds, hero section animations, real-time image/GIF sampling, 3D GLTF model rendering, and morphing animation sequences. WebGPU is selected first by default when supported, WebGL2 with instanced quad GPU batching is the fallback, and Canvas 2D provides an automatic, reliable CPU fallback beneath both.
+Asciiam is a programmable ASCII graphics and animation engine. Its dependency-free runtime supports procedural animation, layered compositions, image/GIF sampling, 3D model rendering, charts, custom cell callbacks, and headless text/ANSI output. Applications range from animated backgrounds and branded transitions to data visualization, interactive art, and terminal graphics.
+
+The browser renderer attempts WebGPU first in `auto` mode when capability detection succeeds, with WebGL2 and Canvas 2D fallback paths. These backends present glyphs; animation evaluation and software mesh rasterization still involve CPU work. Cross-device robustness and performance are active validation goals, not universal guarantees.
 
 ## Capabilities
 
@@ -13,17 +15,19 @@ A dependency-free, efficient HTML5 Canvas, WebGL2, and WebGPU animation engine f
 - **Real-Time Image & Animated GIF Sampling**: Converts raster images (`PNG`, `JPEG`, `WebP`, `AVIF`), `SVG` vectors, and animated `GIF` frames into ASCII glyph matrices with silhouette-aware luminance mapping, tone controls, and inclusive RGB animation range masking.
 - **3D GLTF / Mesh-to-ASCII Renderer**: Built-in 3D software rendering engine supporting `GLTF`/`GLB` models and `OBJ` primitives with perspective/orthographic projections, wireframe, point-cloud, and shaded surface styles.
 - **Playlist Sequencing & Morphing**: Chain multi-step animation sequences (`setSequence()`) with retained-frame `blend` crossfades or real per-cell `morph` transitions (`dissolve`, `scramble`, `flow` styles), step-level repeat controls (`repeat: false`), and sequence loop policies (`loop: false`).
-- **Backdrops & Quality Tiers**: Multi-stop linear, radial, and cubic gradients, edge fade (vignette), trails, custom character density palettes, off-screen auto-pausing, and full accessibility (`prefers-reduced-motion` aware).
+- **Backdrops & Quality Tiers**: Multi-stop linear, radial, and cubic gradients, edge fade (vignette), trails, custom character density palettes, off-screen auto-pausing, and reduced-motion support. Data-bearing visuals still need application-owned accessible text or tables.
 - **Interactive Web Utility**: Dedicated composition authoring tool with 28 presets, live controls, multi-column popovers, code export, image uploads, and sequence editing.
 
 ## Roadmap
 
 The renderer roadmap is a progressive enhancement path: **WebGPU → WebGL2 → Canvas 2D**.
-WebGPU is the planned modern backend for higher-throughput ASCII rendering, but remains
-experimental and evidence-gated until real-device compatibility, fallback behavior, and
-benchmarks justify enabling it by default. WebGL2 remains the current GPU backend, with
-Canvas 2D as the reliable compatibility fallback. See [Rendering](docs/content/guides/rendering.md)
-for the current backend behavior.
+WebGPU is implemented and attempted by the current `auto` policy when detected. Its
+real-device compatibility, fallback lifecycle, and performance still require validation.
+The immediate roadmap has landed the initial timing, failure-isolation, renderer-cleanup,
+typed-customization, and renderer-extraction changes; integrated correctness and device
+validation remain open before further mode expansion. See the [implementation epics](devtracker-source.md#programmable-engine-roadmap-priority-1)
+for ordered work and acceptance criteria, and [Rendering](docs/content/guides/rendering.md)
+for backend details.
 
 Planned extensions include a unified media-asset pipeline for images, animated media, and
 eventually video/audio sources, plus optional audio-visualizer modes. Audio analysis and
@@ -31,16 +35,16 @@ media lifecycle management will remain outside the core renderer so applications
 permissions, playback, cleanup, and performance policy; a visualizer can consume those
 signals through an explicit integration or plugin boundary.
 
-The plugin roadmap will define a versioned, capability-scoped extension API for custom
-modes, media adapters, visualizers, and renderer integrations. Plugin lifecycle, disposal,
-validation, and failure isolation will be part of that contract. Ordinary JavaScript
-plugins should be treated as trusted application code; stronger isolation is a separate
-design concern. Current custom-mode boundaries are documented in
+The current API-v1 plugin subset supports disposable process-wide mode registration and
+instance-owned numeric data snapshots. Media adapters, visualizers, renderer integrations,
+per-instance hooks, and richer schemas remain design work. Ordinary JavaScript plugins
+must be treated as trusted application code; capability names are not a security sandbox.
+Current custom-mode boundaries are documented in
 [Integration and lifecycle](docs/content/guides/integration.md).
 
 ## Releases
 
-The current package and documentation version is `0.10.0`. Release behavior is recorded
+The current package version is `0.26.0`. Release behavior is recorded
 in the [documentation changelog](docs/content/changelog.md). Distributed browser bundles
 contain readable and minified ESM and UMD variants with source maps.
 

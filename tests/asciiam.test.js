@@ -783,6 +783,463 @@ describe("asciiam lifecycle", () => {
         expect(animationFrames.size).toBe(0);
     });
 
+    it.each([
+        [60, null], [60, 60], [60, 30], [60, 15],
+        [120, null], [120, 60], [120, 30], [120, 15],
+    ])("keeps elapsed animation time independent at %p Hz with targetFPS %p", (refreshRate, targetFPS) => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS, speed: 1, respectReducedMotion: false });
+        animation.start();
+        for (let tick = 1; tick <= refreshRate * 2; tick++) animation._runFrame(tick * 1000 / refreshRate);
+        expect(animation._time).toBeCloseTo(2, 1);
+        animation.destroy();
+    });
+
+    it.each([0, 0.5, 2])("scales only simulation time by speed %p across irregular capped ticks", (speed) => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS: 30, speed, interactionDuration: 1, respectReducedMotion: false });
+        animation.triggerInteraction(10, 10);
+        animation.start();
+        const timestamps = [0, 9, 28, 51, 70, 103, 151, 190, 242, 311, 390, 505, 640, 790, 950, 1100];
+        for (const timestamp of timestamps) animation._runFrame(timestamp);
+        expect(animation._time).toBeCloseTo(1.1 * speed, 1);
+        expect(animation._interaction).toBeNull();
+        animation.destroy();
+    });
+
+    it("preserves accumulated time when the frame cap changes mid-run", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS: 60, respectReducedMotion: false });
+        animation.start();
+        for (let tick = 0; tick <= 60; tick++) animation._runFrame(tick * 1000 / 60);
+        animation.setOption("targetFPS", 15);
+        for (let tick = 61; tick <= 120; tick++) animation._runFrame(tick * 1000 / 60);
+        expect(animation._time).toBeCloseTo(2, 1);
+        animation.destroy();
+    });
+
+    it.each([null, 30, 15])("feeds one accumulated clock to morph, sequence, and image work at cap %p", (targetFPS) => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS, respectReducedMotion: false });
+        animation._sequence = { running: true };
+        const morph = jest.spyOn(animation, "_advanceMorph").mockImplementation(() => {});
+        const sequence = jest.spyOn(animation, "_advanceSequence").mockImplementation(() => {});
+        const image = jest.spyOn(animation, "_advanceImageFrames").mockImplementation(() => {});
+        animation.start();
+        for (let tick = 1; tick <= 120; tick++) animation._runFrame(tick * 1000 / 60);
+        const total = (spy) => spy.mock.calls.reduce((sum, [elapsed]) => sum + elapsed, 0);
+        expect(total(morph)).toBeCloseTo(2000, -1);
+        expect(total(sequence)).toBeCloseTo(total(morph), 5);
+        expect(total(image)).toBeCloseTo(total(morph), 5);
+        animation.destroy();
+    });
+
+    it.each([
+        [60, null], [60, 60], [60, 30], [60, 15],
+        [120, null], [120, 60], [120, 30], [120, 15],
+    ])("completes a non-looping sequence and morph at %p Hz with cap %p", (refreshRate, targetFPS) => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS, respectReducedMotion: false });
+        const morphComplete = jest.fn();
+        const sequenceComplete = jest.fn();
+        animation.on("sequenceMorphComplete", morphComplete);
+        animation.on("sequenceComplete", sequenceComplete);
+        animation.setSequence([
+            { mode: "wave", duration: 0.5 },
+            { mode: "ripple", duration: 1, transition: { type: "morph", duration: 0.5 } },
+        ], { loop: false });
+        animation.playSequence();
+        animation.start();
+        for (let tick = 1; tick <= refreshRate * 2; tick++) animation._runFrame(tick * 1000 / refreshRate);
+        expect(morphComplete).toHaveBeenCalledTimes(1);
+        expect(sequenceComplete).toHaveBeenCalledTimes(1);
+        expect(animation.getSequenceState()).toEqual(expect.objectContaining({
+            running: false,
+            completed: true,
+            morphing: false,
+        }));
+        animation.destroy();
+    });
+
+    it.each([
+        [60, null], [60, 60], [60, 30], [60, 15],
+        [120, null], [120, 60], [120, 30], [120, 15],
+    ])("advances decoded animated-image frames at %p Hz with cap %p", (refreshRate, targetFPS) => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS, animateImageFrames: true, respectReducedMotion: false });
+        animation._animatedImage = true;
+        animation._sourceImage = { width: 1, height: 1 };
+        const frames = [
+            { grid: { chars: ["A"] }, duration: 250 },
+            { grid: { chars: ["B"] }, duration: 350 },
+        ];
+        animation._capturedImageFrames = frames;
+        animation._imageFrameIndex = 0;
+        animation._imageFrameAccumulator = 0;
+        animation.start();
+        for (let tick = 1; tick <= refreshRate * 2; tick++) animation._runFrame(tick * 1000 / refreshRate);
+        expect(animation._imageFrameIndex).toBe(0);
+        expect(animation._imageFrameAccumulator).toBeGreaterThanOrEqual(190);
+        expect(animation._imageFrameAccumulator).toBeLessThan(220);
+        expect(animation._imageGrid).toBe(frames[0].grid);
+        animation.destroy();
+    });
+
+    it("clears offscreen elapsed time before returning to the visible scheduler", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS: 30, respectReducedMotion: false });
+        animation.start();
+        animation._runFrame(0);
+        animation._runFrame(34);
+        const before = animation._time;
+        animation._visible = false;
+        animation._runFrame(5000);
+        animation._visible = true;
+        animation._runFrame(6000);
+        animation._runFrame(6034);
+        expect(animation._time - before).toBeCloseTo(0.0507, 3);
+        animation.destroy();
+    });
+
+    it("does not advance through stopped or hidden wall-clock intervals", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { targetFPS: 30, respectReducedMotion: false });
+        animation.start();
+        animation._runFrame(0);
+        animation._runFrame(34);
+        const beforePause = animation._time;
+        animation.stop();
+        animation.start();
+        animation._runFrame(5000);
+        animation._runFrame(5034);
+        expect(animation._time - beforePause).toBeCloseTo(0.0507, 3);
+        animation.destroy();
+    });
+
+    it("reports measured CPU work without requiring an attached stats element", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { showStats: true, extendedStats: true, respectReducedMotion: false });
+        animation.attachStats(null);
+        animation._updateStats(0, 3);
+        animation._updateStats(600, 5);
+        expect(animation.getStats().frameWorkMs).toBe(4);
+        animation.destroy();
+    });
+
+    it("contains a failing instance and continues the shared scheduler", () => {
+        const firstHost = document.querySelector("#host");
+        const secondHost = document.createElement("div");
+        document.body.appendChild(secondHost);
+        [firstHost, secondHost].forEach((host) => Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        }));
+        const failure = new Error("custom mode failed");
+        const first = new asciiam(firstHost, { mode: "custom", customCell: () => { throw failure; }, respectReducedMotion: false });
+        const second = new asciiam(secondHost, { respectReducedMotion: false });
+        const onError = jest.fn();
+        first.on("error", onError);
+        first.start();
+        second.start();
+        animationFrames.clear();
+        expect(() => asciiam._tickFrame(16.7)).not.toThrow();
+        expect(first._running).toBe(false);
+        expect(second._lastDrawnCount).toBeGreaterThan(0);
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ error: failure, phase: "frame" }), first);
+        expect(animationFrames.size).toBe(1);
+        first.destroy();
+        second.destroy();
+    });
+
+    it.each([0, 1])("isolates a failing instance at position %p among three surfaces", (failureIndex) => {
+        const hosts = [document.querySelector("#host"), document.createElement("div"), document.createElement("div")];
+        hosts.slice(1).forEach((host) => document.body.appendChild(host));
+        hosts.forEach((host) => Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        }));
+        const instances = hosts.map((host, index) => new asciiam(host, index === failureIndex
+            ? { mode: "custom", customCell: () => { throw new Error("failed cell"); }, respectReducedMotion: false }
+            : { respectReducedMotion: false }));
+        instances.forEach((instance) => instance.start());
+        animationFrames.clear();
+        asciiam._tickFrame(16.7);
+        expect(instances[failureIndex]._running).toBe(false);
+        expect(instances.filter((_, index) => index !== failureIndex).every((instance) => instance._lastDrawnCount > 0)).toBe(true);
+        expect(animationFrames.size).toBe(1);
+        const drawn = instances.map((instance) => instance._lastDrawnCount);
+        animationFrames.clear();
+        asciiam._tickFrame(33.4);
+        expect(instances[failureIndex]._lastDrawnCount).toBe(drawn[failureIndex]);
+        expect(animationFrames.size).toBe(1);
+        instances.forEach((instance) => instance.destroy());
+        hosts.slice(1).forEach((host) => host.remove());
+    });
+
+    it("keeps one shared RAF when a frame listener destroys and starts instances during a tick", () => {
+        const hosts = [document.querySelector("#host"), document.createElement("div"), document.createElement("div")];
+        hosts.slice(1).forEach((host) => document.body.appendChild(host));
+        hosts.forEach((host) => Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        }));
+        const first = new asciiam(hosts[0], { respectReducedMotion: false });
+        const removed = new asciiam(hosts[1], { respectReducedMotion: false });
+        const added = new asciiam(hosts[2], { respectReducedMotion: false });
+        first.on("frame", () => {
+            removed.destroy();
+            added.start();
+        });
+        first.start();
+        removed.start();
+        expect(animationFrames.size).toBe(1);
+        animationFrames.clear();
+        asciiam._tickFrame(16.7);
+        expect(first._lastDrawnCount).toBeGreaterThan(0);
+        expect(removed._lastDrawnCount).toBeUndefined();
+        expect(added._lastDrawnCount).toBeUndefined();
+        expect(animationFrames.size).toBe(1);
+        animationFrames.clear();
+        asciiam._tickFrame(33.4);
+        expect(added._lastDrawnCount).toBeGreaterThan(0);
+        expect(animationFrames.size).toBe(1);
+        first.destroy();
+        added.destroy();
+        expect(animationFrames.size).toBe(0);
+        hosts.slice(1).forEach((host) => host.remove());
+    });
+
+    it("bounds throwing error subscribers and restores custom layer state after failure", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
+        const animation = new asciiam(host, { renderer: "canvas2d", mode: "wave", respectReducedMotion: false });
+        const originalOpts = animation.opts;
+        const originalImageGrid = animation._imageGrid;
+        const originalMesh = animation._mesh;
+        animation.on("error", () => { throw new Error("error subscriber failed"); });
+        animation.setLayers([{ mode: "custom", options: { customCell: () => { throw new Error("layer failed"); }, color: "#ff0000" } }]);
+        expect(() => animation._draw(16.7)).toThrow("layer failed");
+        expect(animation.opts).toBe(originalOpts);
+        expect(animation._imageGrid).toBe(originalImageGrid);
+        expect(animation._mesh).toBe(originalMesh);
+        expect(animation.opts.mode).toBe("wave");
+        animation._reportError(new Error("frame failed"), "frame");
+        expect(diagnostic).toHaveBeenCalledTimes(1);
+        animation.setLayers([{ mode: "wave", options: { color: "#00ff00" } }]);
+        expect(() => animation._draw(16.7)).not.toThrow();
+        diagnostic.mockRestore();
+        animation.destroy();
+    });
+
+    it("isolates listener failures and keeps notifying later subscribers", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { respectReducedMotion: false });
+        const observed = jest.fn();
+        const onError = jest.fn();
+        animation.on("frame", () => { throw new Error("listener failed"); });
+        animation.on("frame", observed);
+        animation.on("error", onError);
+        animation.start();
+        animation._runFrame(16.7);
+        expect(observed).toHaveBeenCalled();
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ phase: "event-listener", event: "frame" }), animation);
+        expect(animation._running).toBe(true);
+        animation.destroy();
+    });
+
+    it("applies custom cell colors without leaking pooled color state", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 32 },
+            clientHeight: { configurable: true, value: 20 },
+        });
+        const animation = new asciiam(host, {
+            renderer: "canvas2d",
+            mode: "custom",
+            customCell: ({ col }) => col === 0 ? { char: "X", color: "red" } : { char: "Y" },
+            respectReducedMotion: false,
+        });
+        const first = animation._computeCell(0, 0, 0, 0);
+        expect(first.color).toBe("red");
+        const second = animation._computeCell(1, 0, animation.charW, 0);
+        expect(second.color).toBeNull();
+        animation.destroy();
+    });
+
+    it("validates setOptions before mutation and coalesces geometry work", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const animation = new asciiam(host, { respectReducedMotion: false });
+        const resize = jest.spyOn(animation, "_resize");
+        const font = jest.spyOn(animation, "_buildFontCache");
+        expect(() => animation.setOptions({ fontSize: 18, density: 1.2, resolutionScale: 1.5 })).not.toThrow();
+        expect(resize).toHaveBeenCalledTimes(1);
+        expect(font).toHaveBeenCalledTimes(1);
+        const previous = animation.opts.fontSize;
+        expect(() => animation.setOptions({ fontSize: 20, targetFPS: 0 })).toThrow(RangeError);
+        expect(animation.opts.fontSize).toBe(previous);
+        expect(() => animation.setOptions({ fontSize: 20, layers: [{ mode: "wave", options: { density: Number.NaN } }] })).toThrow(RangeError);
+        expect(animation.opts.fontSize).toBe(previous);
+        expect(() => animation.setOptions({ charSet: null })).toThrow(TypeError);
+        animation.setOptions({ quality: "ultra", density: 1.1 });
+        expect(animation.opts.quality).toBe("ultra");
+        expect(animation.opts.density).toBe(1.1);
+        animation.destroy();
+    });
+
+    it("installs and disposes versioned mode plugins without affecting other modes", () => {
+        const teardown = jest.fn();
+        const handle = asciiam.use({
+            apiVersion: 1,
+            name: "test-data-mode",
+            capabilities: ["mode", "data"],
+            setup(api) {
+                api.registerMode("test-heatmap", ({ data, col }) => ({ char: "#", intensity: data?.[col] || 0 }));
+                return teardown;
+            },
+        });
+        expect(asciiam._registry["test-heatmap"]).toEqual(expect.any(Function));
+        expect(() => asciiam.use({ apiVersion: 1, name: "test-data-mode", capabilities: [], setup() {} })).toThrow();
+        handle.dispose();
+        handle.dispose();
+        expect(asciiam._registry["test-heatmap"]).toBeUndefined();
+        expect(teardown).toHaveBeenCalledTimes(1);
+    });
+
+    it("rejects unsupported plugins and rolls back partial setup", () => {
+        expect(() => asciiam.use({ apiVersion: 2, name: "future", capabilities: [], setup() {} })).toThrow(TypeError);
+        expect(() => asciiam.use({ apiVersion: 1, name: "renderer", capabilities: ["renderer"], setup() {} })).toThrow(TypeError);
+        expect(() => asciiam.use({
+            apiVersion: 1,
+            name: "broken-setup",
+            capabilities: ["mode"],
+            setup(api) {
+                api.registerMode("rolled-back-mode", () => ({ char: "X" }));
+                throw new Error("setup failed");
+            },
+        })).toThrow("setup failed");
+        expect(asciiam._registry["rolled-back-mode"]).toBeUndefined();
+        expect(asciiam._plugins.has("broken-setup")).toBe(false);
+    });
+
+    it("contains plugin disposal failures after unregistering owned modes", () => {
+        const diagnostic = jest.spyOn(console, "error").mockImplementation(() => {});
+        const handle = asciiam.use({
+            apiVersion: 1,
+            name: "broken-disposal",
+            capabilities: ["mode"],
+            setup(api) {
+                api.registerMode("temporary-mode", () => ({ char: "T" }));
+                return () => { throw new Error("dispose failed"); };
+            },
+        });
+        handle.dispose();
+        expect(asciiam._registry["temporary-mode"]).toBeUndefined();
+        expect(diagnostic).toHaveBeenCalledTimes(1);
+        diagnostic.mockRestore();
+    });
+
+    it("keeps data snapshots independent across instances", () => {
+        const hosts = [document.querySelector("#host"), document.createElement("div")];
+        document.body.appendChild(hosts[1]);
+        for (const host of hosts) Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 32 },
+            clientHeight: { configurable: true, value: 20 },
+        });
+        const observed = [null, null];
+        const animations = hosts.map((host, index) => new asciiam(host, {
+            renderer: "canvas2d",
+            mode: "custom",
+            customCell: ({ data }) => {
+                observed[index] = data?.[0];
+                return { char: "#" };
+            },
+            respectReducedMotion: false,
+        }));
+        animations[0].setData([0.2]);
+        animations[1].setData([0.8]);
+        animations[0]._computeCell(0, 0, 0, 0);
+        animations[1]._computeCell(0, 0, 0, 0);
+        expect(observed[0]).toBeCloseTo(0.2);
+        expect(observed[1]).toBeCloseTo(0.8);
+        for (const animation of animations) animation.destroy();
+        hosts[1].remove();
+    });
+
+    it("publishes an owned numeric data snapshot to custom cells", () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 32 },
+            clientHeight: { configurable: true, value: 20 },
+        });
+        let observed;
+        const animation = new asciiam(host, {
+            renderer: "canvas2d",
+            mode: "custom",
+            customCell: ({ data }) => {
+                observed = data?.[0];
+                return { char: "#" };
+            },
+            respectReducedMotion: false,
+        });
+        const producer = new Float32Array([0.25, 0.75]);
+        animation.setData(producer);
+        producer[0] = 1;
+        animation._computeCell(0, 0, 0, 0);
+        expect(observed).toBe(0.25);
+        expect(() => animation.setData([0.5, Number.NaN])).toThrow(TypeError);
+        animation._computeCell(0, 0, 0, 0);
+        expect(observed).toBe(0.25);
+        animation.destroy();
+    });
+
     it("selects WebGL2 explicitly and batches glyphs on the GPU backend", () => {
         const host = document.querySelector("#host");
         Object.defineProperties(host, {
@@ -878,6 +1335,95 @@ describe("asciiam lifecycle", () => {
         } finally {
             animation?.destroy();
             warn.mockRestore();
+        }
+    });
+
+    it("cancels pending WebGPU initialization and disposes a late device after destroy", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        let resolveDevice;
+        const lateDevice = { destroy: jest.fn(), lost: new Promise(() => {}) };
+        const requestDevice = jest.fn(() => new Promise((resolve) => { resolveDevice = resolve; }));
+        const secureDescriptor = Object.getOwnPropertyDescriptor(globalThis, "isSecureContext");
+        const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, "gpu");
+        Object.defineProperty(globalThis, "isSecureContext", { configurable: true, value: true });
+        Object.defineProperty(globalThis.navigator, "gpu", {
+            configurable: true,
+            value: {
+                requestAdapter: jest.fn(() => Promise.resolve({ requestDevice })),
+                getPreferredCanvasFormat: jest.fn(() => "bgra8unorm"),
+            },
+        });
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        let animation;
+        try {
+            animation = new asciiam(host, { renderer: "webgpu", respectReducedMotion: false });
+            const renderer = animation._webgl;
+            await Promise.resolve();
+            expect(requestDevice).toHaveBeenCalledTimes(1);
+            animation.destroy();
+            resolveDevice(lateDevice);
+            await renderer.ready.catch(() => {});
+            expect(lateDevice.destroy).toHaveBeenCalledTimes(1);
+            expect(host.querySelector("canvas")).toBeNull();
+        } finally {
+            animation?.destroy();
+            warn.mockRestore();
+            if (secureDescriptor) Object.defineProperty(globalThis, "isSecureContext", secureDescriptor);
+            else delete globalThis.isSecureContext;
+            if (navigatorDescriptor) Object.defineProperty(globalThis.navigator, "gpu", navigatorDescriptor);
+            else delete globalThis.navigator.gpu;
+        }
+    });
+
+    it("ignores a late WebGPU A device after Canvas 2D and WebGPU B are active", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const { device: deviceB, teardown } = setupMockWebGPU();
+        let resolveDeviceA;
+        const deviceA = { destroy: jest.fn(), lost: new Promise(() => {}) };
+        const requestDeviceA = jest.fn(() => new Promise((resolve) => { resolveDeviceA = resolve; }));
+        const requestDeviceB = jest.fn(() => Promise.resolve(deviceB));
+        globalThis.navigator.gpu.requestAdapter
+            .mockImplementationOnce(() => Promise.resolve({ requestDevice: requestDeviceA }))
+            .mockImplementationOnce(() => Promise.resolve({ requestDevice: requestDeviceB }));
+        let animation;
+        try {
+            animation = new asciiam(host, { renderer: "canvas2d", respectReducedMotion: false });
+            const changes = jest.fn();
+            const fallbacks = jest.fn();
+            animation.on("rendererChange", changes);
+            animation.on("rendererFallback", fallbacks);
+            animation.setRenderer("webgpu");
+            const rendererA = animation._webgl;
+            await Promise.resolve();
+            expect(requestDeviceA).toHaveBeenCalledTimes(1);
+            animation.setRenderer("canvas2d");
+            animation.setRenderer("webgpu");
+            const rendererB = animation._webgl;
+            await rendererB.ready;
+            const currentCanvas = animation.canvas;
+            const changesBeforeLateA = changes.mock.calls.length;
+            resolveDeviceA(deviceA);
+            await rendererA.ready.catch(() => {});
+            await Promise.resolve();
+            expect(deviceA.destroy).toHaveBeenCalledTimes(1);
+            expect(requestDeviceB).toHaveBeenCalledTimes(1);
+            expect(animation._webgl).toBe(rendererB);
+            expect(animation.getRendererInfo()).toEqual(expect.objectContaining({ requested: "webgpu", backend: "webgpu" }));
+            expect(animation.canvas).toBe(currentCanvas);
+            expect(host.querySelectorAll("canvas")).toHaveLength(1);
+            expect(changes).toHaveBeenCalledTimes(changesBeforeLateA);
+            expect(fallbacks).not.toHaveBeenCalled();
+        } finally {
+            animation?.destroy();
+            teardown();
         }
     });
 

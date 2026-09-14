@@ -10,7 +10,12 @@ A container target receives a canvas owned by the instance. An existing canvas r
 
 ## Shared scheduling
 
-All running instances belong to `asciiam._activeInstances`. One static `requestAnimationFrame` callback advances the set and reschedules itself while at least one instance remains active. Per-instance frame-rate caps, visibility state, mode time, and statistics remain independent.
+All running instances belong to `asciiam._activeInstances`. One static `requestAnimationFrame` callback advances a snapshot of the set and reschedules itself in a `finally` path while at least one instance remains active. Per-instance frame-rate caps, visibility state, mode time, and statistics remain independent. A frame failure stops and reports only its owning instance; event-listener failures are reported individually so later subscribers still run.
+
+The browser timestamp records display cadence. Each instance separately accumulates active
+elapsed time until its FPS cap permits presentation. The accumulated value advances
+sequences, morphs, simulation time, interactions, and image playback exactly once. Stop,
+hidden, and off-screen boundaries clear both timestamps and accumulated time.
 
 Extended diagnostics are an explicit opt-in path. The disabled path retains no history
 buffer and reads no high-resolution timer. The enabled path measures the existing frame,
@@ -44,16 +49,43 @@ Mode functions compute glyph, opacity, intensity, weight, and optional color. Th
 
 | Backend | Responsibility | Fallback behavior |
 | --- | --- | --- |
+| WebGPU | White glyph atlas, reusable instance/uniform buffers, shader color and gradients, backdrop and trail surfaces. | Async failure or current-device loss resolves to WebGL2, then Canvas 2D. |
 | WebGL2 | White glyph atlas, instance buffer, shader color and gradients, backdrop and trail surfaces. | Construction or context loss resolves to Canvas 2D. |
 | Canvas 2D | Direct text drawing or glyph-atlas copies with cached state mutations. | Becomes a no-op only when no 2D context can be acquired. |
 
 `setRenderer()` replaces presentation resources but retains mode time, options, image data, sequence state, events, and target ownership.
+Every asynchronous renderer attempt has an owner identity and generation. Success,
+failure, and device-loss callbacks commit only while both still match the instance's
+current renderer. Switching or destroying invalidates the generation first. A device that
+arrives after invalidation is disposed immediately.
+
+## Runtime ownership
+
+| State | Owner | Consumer boundary | Disposal or reset |
+| --- | --- | --- | --- |
+| Display timestamp and FPS remainder | Instance scheduler state | `_runFrame(timestamp)` | Stop, hidden/off-screen resume, destroy |
+| Simulation, sequence, morph, interaction, image clocks | Instance timeline | One accumulated elapsed value per presented frame | Mode/sequence lifecycle or destroy |
+| Scene options and normalized layers | Instance facade | Mode computation and composition | Replacement or destroy |
+| Image/model source and async tokens | Instance or normalized layer | Sampling/rasterization | Clear, replacement, abort/token invalidation, destroy |
+| Glyph/cell scratch values | Instance | Dense/sparse computation into backend calls | Reused each cell/frame; never retained by consumers |
+| Shared atlas/static-wave caches | `asciiam` class | Instances retain direct active references | Bounded eviction |
+| GPU contexts, buffers, textures, batches | Renderer object | `begin`, `surface`, `setAtlas`, `push`, `flush`, `resize` | Idempotent renderer `destroy()` |
+| Canvas drawing state | Canvas 2D renderer path | One composition pass | `save`/`restore`; guaranteed layer restoration |
+
+The presentation contract is backend-neutral at the call boundary: initialize, resize,
+set an atlas, begin a frame, submit optional surfaces and reusable glyph-cell data, flush,
+report capabilities/adapter information, and dispose. Presentation backends do not own
+animation time, source playback, sequence progression, or application events. The current
+source now keeps WebGL2 and WebGPU implementations in `src/renderers.js` while the facade
+retains Canvas 2D composition, fallback policy, and clocks. Scheduling/timeline and
+composition/media extraction remain separate AA-05.2 follow-ups; backend dependencies
+must become explicit before treating file separation as architectural completion.
 
 ## Mode models
 
 `asciiam.BUILT_IN_MODES` is the public inventory used for documentation counts. `SPARSE_MODES` identifies algorithms that bypass a complete grid scan. The main dispatch path routes built-in dense modes, named registered callbacks, and instance-local custom callbacks.
 
-Registered and custom callbacks execute in the dense path. They receive a reused cell API object. Returning `api.set(...)` avoids allocating a new object for every cell.
+Registered and custom callbacks execute in the dense path. They receive a reused cell API object. Returning `api.set(...)` avoids allocating a new object for every cell and accepts an optional per-cell color. The API object and returned cell are borrowed scratch values and must not be retained across callbacks.
 
 `hoverZone` consumes the target-local coordinate maintained by pointer movement or `setCursor()`. `clickZone` consumes a short-lived interaction record created by pointer press or `triggerInteraction()`. Its elapsed time is advanced independently of mode `speed`, so `interactionDuration` remains a wall-clock duration. Both modes use the dense renderer path and therefore support Canvas 2D, WebGL2, custom character sets, gradients, and image-backed glyph output.
 
@@ -129,6 +161,9 @@ resolves both `blend` and `morph` to cuts.
 ## Lifecycle invariants
 
 - No instance may remain in the shared scheduler after `stop()` or `destroy()`.
+- A failure in one instance may not prevent another instance from receiving the same tick or the scheduler from requesting its next tick.
+- Temporary layer options, media references, and Canvas state restore through exceptions.
+- A stale asynchronous renderer callback may not resize, emit, replace DOM, or change fallback state.
 - `destroy()` invalidates pending image work before releasing image and renderer references.
 - Mode-local time resets on explicit mode changes.
 - Renderer replacement does not replace instance-level subscriptions or sequence state.

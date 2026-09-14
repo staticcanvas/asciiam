@@ -4,10 +4,10 @@
  * @module webutil
  */
 
-import { highlightJavaScript } from "./webutil-code.js?v=ffdd9fa4e3f0";
-import { normalizeSequenceDraft, serializeSequenceDraft } from "./webutil-sequence.js?v=ffdd9fa4e3f0";
-import { applyOptionHelp } from "./webutil-help.js?v=ffdd9fa4e3f0";
-import { Lume } from "../libs/lume/lume.mjs?v=ffdd9fa4e3f0";
+import { highlightJavaScript } from "./webutil-code.js?v=a35903b0490e";
+import { normalizeSequenceDraft, serializeSequenceDraft } from "./webutil-sequence.js?v=a35903b0490e";
+import { applyOptionHelp } from "./webutil-help.js?v=a35903b0490e";
+import { Lume } from "../libs/lume/lume.mjs?v=a35903b0490e";
 
 const asciiam = window.asciiam;
 // Sets data-lume/data-lume-tier on every recognized control's label (and injects a
@@ -91,6 +91,22 @@ const requestedPreset = requestedPresetName && Object.prototype.hasOwnProperty.c
     ? asciiam.presets[requestedPresetName]
     : null;
 let requestedConfig = null;
+function sanitizeImportedOptions(candidate) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+    const excluded = new Set(["__proto__", "prototype", "constructor", "customCell"]);
+    const safe = Object.fromEntries(Object.entries(candidate).filter(([key]) => !excluded.has(key)));
+    if (Array.isArray(safe.layers)) {
+        safe.layers = safe.layers.map((layer) => {
+            if (!layer || typeof layer !== "object" || Array.isArray(layer)) return layer;
+            const copy = Object.fromEntries(Object.entries(layer).filter(([key]) => !excluded.has(key)));
+            if (copy.options && typeof copy.options === "object" && !Array.isArray(copy.options)) {
+                copy.options = Object.fromEntries(Object.entries(copy.options).filter(([key]) => !excluded.has(key)));
+            }
+            return copy;
+        });
+    }
+    return safe;
+}
 try {
     const encoded = queryParameters.get("config");
     if (encoded) {
@@ -99,13 +115,13 @@ try {
         const binary = atob(padded);
         const percentEncoded = Array.from(binary, (character) => `%${character.charCodeAt(0).toString(16).padStart(2, "0")}`).join("");
         const candidate = JSON.parse(decodeURIComponent(percentEncoded));
-        if (candidate && !Array.isArray(candidate) && typeof candidate === "object") requestedConfig = candidate;
+        requestedConfig = sanitizeImportedOptions(candidate);
     }
 } catch {
     requestedConfig = null;
 }
 const requestedImageOptions = requestedImageSource ? { image: requestedImageSource, colorFromImage: true } : {};
-const initialOptions = Object.assign({}, demoDefaults, restoredSettings?.options || {}, requestedPreset || {}, requestedConfig || {}, requestedImageOptions);
+const initialOptions = Object.assign({}, demoDefaults, sanitizeImportedOptions(restoredSettings?.options) || {}, requestedPreset || {}, requestedConfig || {}, requestedImageOptions);
 const rawInitialFps = initialOptions.targetFPS;
 initialOptions.targetFPS = rawInitialFps === null || rawInitialFps === undefined || rawInitialFps === 0 || rawInitialFps === "0" ? 0 : Math.min(540, Math.max(0, Number(rawInitialFps) || 60));
 let activeImageSource = typeof initialOptions.image === "string" ? initialOptions.image : null;
@@ -1136,14 +1152,15 @@ document.getElementById("preset").onchange = (e) => {
 
 document.getElementById("quality").onchange = (e) => {
     anim.setOption("quality", e.target.value);
-    anim.setOption("targetFPS", Number(document.getElementById("targetFPS").value));
+    const fps = Number(document.getElementById("targetFPS").value);
+    anim.setOption("targetFPS", fps === 0 ? null : fps);
     document.getElementById("preset").value = "";
     renderUsage();
 };
 const targetFPS = document.getElementById("targetFPS");
 targetFPS.oninput = (event) => {
     const value = Number(event.target.value);
-    anim.setOption("targetFPS", value === 0 ? 0 : value);
+    anim.setOption("targetFPS", value === 0 ? null : value);
     document.getElementById("targetFPSVal").textContent = value === 0 ? "Auto" : `${value} fps`;
     setRangeFill(event.target);
     document.getElementById("preset").value = "";
@@ -2217,12 +2234,28 @@ function syncControlsFromOpts() {
     syncSequenceEditorFromOpts();
     syncLayerEditorFromOpts();
 }
+function serializableLayers() {
+    return anim.getLayers().map((layer) => {
+        const copy = {
+            mode: layer.mode,
+            opacity: layer.opacity,
+            blendMode: layer.blendMode,
+        };
+        if (layer.options) copy.options = Object.fromEntries(Object.entries(layer.options).filter(([key, value]) => key !== "customCell" && typeof value !== "function"));
+        if (layer.image) copy.image = layer.image;
+        if (layer.imageOptions) copy.imageOptions = layer.imageOptions;
+        if (layer.meshPrimitive) copy.meshPrimitive = layer.meshPrimitive;
+        if (typeof layer.model === "string") copy.model = layer.model;
+        if (layer.modelOptions) copy.modelOptions = layer.modelOptions;
+        return copy;
+    });
+}
 function usageSource() {
     const colorMode = document.getElementById("colorMode").value;
     const options = {
         mode: anim.opts.mode,
         quality: anim.opts.quality,
-        targetFPS: Number(targetFPS.value),
+        targetFPS: Number(targetFPS.value) || null,
         resolutionScale: anim.opts.resolutionScale,
         autoQuality: anim.opts.autoQuality,
         renderer: anim.opts.renderer,
@@ -2287,7 +2320,7 @@ function usageSource() {
     }
     if (anim.opts.sweepDuration) options.sweepDuration = anim.opts.sweepDuration;
     if (anim.opts.delayCurve) options.delayCurve = anim.opts.delayCurve;
-    if (Array.isArray(anim.opts.layers) && anim.opts.layers.length) options.layers = anim.opts.layers;
+    if (anim.getLayers().length) options.layers = serializableLayers();
     if (colorMode === "gradient" && anim.opts.gradient) options.gradient = anim.opts.gradient;
     if (colorMode === "hueRotate" || colorMode === "breathe") options.colorAnimation = anim.opts.colorAnimation;
     if (anim.opts.backdrop && anim.opts.backdrop.enabled) options.backdrop = anim.opts.backdrop;
@@ -2320,7 +2353,8 @@ function getPersistableOptions() {
     ];
     const options = {};
     keys.forEach((key) => {
-        if (anim.opts[key] !== undefined) options[key] = anim.opts[key];
+        if (key === "layers") options.layers = serializableLayers();
+        else if (anim.opts[key] !== undefined) options[key] = anim.opts[key];
     });
     if (activeImageSource) options.image = activeImageSource;
     options.quality = document.getElementById("quality").value;

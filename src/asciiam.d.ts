@@ -34,8 +34,11 @@ export type asciiamMode =
   | 'custom'
   | (string & {});
 
+export type asciiamAlign = 'center' | 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
 export type asciiamEvent =
   | 'ready'
+  | 'error'
   | 'resize'
   | 'frame'
   | 'sequenceStart'
@@ -68,7 +71,7 @@ export type asciiamEvent =
 export interface asciiamLayerConfig {
   mode: asciiamMode;
   /** Overlaid onto the instance's options for this layer's draw pass only, then restored. A `mode` key here is ignored — use the top-level `mode` field instead. */
-  options?: Record<string, unknown> | null;
+  options?: Partial<Omit<asciiamOptions, 'mode' | 'layers'>> | null;
   opacity?: number;
   blendMode?: GlobalCompositeOperation | string;
   /**
@@ -292,6 +295,9 @@ export interface asciiamSequenceState {
 }
 
 export interface asciiamEventDetail {
+  error?: unknown;
+  phase?: 'frame' | 'event-listener' | string;
+  event?: asciiamEvent;
   width?: number;
   height?: number;
   cols?: number;
@@ -442,8 +448,51 @@ export interface asciiamOptions {
   model?: asciiamModelSource | null;
   /** Gates the 3D mesh media layer; disabling skips mesh rendering without clearing the loaded mesh/model. Defaults to `false` — `setMesh()`/`setModel()` load geometry, but it stays hidden until this is set to `true`. */
   meshEnabled?: boolean;
-  customCell?: ((api: Record<string, unknown>) => unknown) | null;
-  [key: string]: unknown;
+  customCell?: asciiamCellCallback | null;
+}
+
+export interface asciiamCellResult {
+  char: string;
+  opacity?: number;
+  intensity?: number;
+  bold?: boolean;
+  color?: string | null;
+}
+
+export interface asciiamCellApi {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  time: number;
+  cols: number;
+  rows: number;
+  w: number;
+  h: number;
+  charSet: string;
+  /** Read-only snapshot published by `setData()`, or null when no field is active. */
+  data: Readonly<ArrayLike<number>> | null;
+  seed(col: number, row: number): number;
+  /** Returns a borrowed cell object. Copy its fields before the next callback. */
+  set(char: string, opacity?: number, intensity?: number, bold?: boolean, color?: string | null): asciiamCellResult;
+}
+
+export type asciiamCellCallback = (api: asciiamCellApi) => asciiamCellResult | null | undefined;
+
+export interface asciiamPluginApi {
+  registerMode(name: string, callback: asciiamCellCallback): string;
+}
+
+export interface asciiamPlugin {
+  apiVersion: 1;
+  name: string;
+  capabilities: readonly ('mode' | 'data')[];
+  setup(api: asciiamPluginApi): void | (() => void);
+}
+
+export interface asciiamPluginHandle {
+  readonly name: string;
+  dispose(): void;
 }
 
 export default class asciiam {
@@ -453,7 +502,8 @@ export default class asciiam {
   static readonly CHARACTER_SETS: Record<string, string>;
   static readonly presets: Record<string, asciiamOptions>;
   static isSupported(): boolean;
-  static registerMode(name: string, fn: (api: Record<string, unknown>) => unknown): void;
+  static registerMode(name: string, fn: asciiamCellCallback): void;
+  static use(plugin: asciiamPlugin): asciiamPluginHandle;
   static createMeshPrimitive(name: 'cube' | 'plane' | 'icosphere' | 'torus', options?: Record<string, number>): asciiamMeshData;
   static loadModel(source: asciiamModelSource, options?: asciiamModelLoadOptions): Promise<asciiamMeshData>;
   static registerGltfDecoder(name: string, decoderFn: (extensionData: unknown, context: Record<string, unknown>) => unknown): void;
@@ -470,7 +520,9 @@ export default class asciiam {
   on(event: asciiamEvent, listener: (detail: asciiamEventDetail, animation: asciiam) => void): () => void;
   off(event: asciiamEvent, listener: (detail: asciiamEventDetail, animation: asciiam) => void): void;
   setMode(mode: asciiamMode): void;
-  setOption(key: string, value: unknown): void;
+  setOption<K extends keyof asciiamOptions>(key: K, value: asciiamOptions[K]): void;
+  setOptions(options: Partial<asciiamOptions>): this;
+  setData(values: ArrayLike<number> | null): this;
   setTarget(target: string | HTMLElement): void;
   setSequence(steps: asciiamSequenceStep[], options?: asciiamSequenceOptions): this;
   playSequence(startIndex?: number): this;

@@ -46,7 +46,7 @@ describe("local image library", () => {
         expect(existsSync(projectUrl("docs/static/webutil/assets/branding/asciiam-logo.svg"))).toBe(true);
         expect(page).toContain('rel="icon" href="./assets/branding/asciiam-logo.svg"');
         expect(page).toContain('class="brand-icon"');
-        expect(readme).toContain("![asciiam — ASCII Background Animator](branding/asciiam-banner.svg)");
+        expect(readme).toContain("![asciiam — A programmable ASCII graphics and animation engine](branding/asciiam-banner.svg)");
         expect(existsSync(projectUrl("branding/asciiam-banner.svg"))).toBe(true);
     });
 });

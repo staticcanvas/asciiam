@@ -145,4 +145,23 @@ describe("ASCII Charting API", () => {
         expect(webglAtlas.characterIndex.has("─")).toBe(true);
         expect(webglAtlas.characterIndex.has("M")).toBe(true);
     });
+
+    it("scales numeric gutters and suppresses legends on tiny logical grids", () => {
+        anim = new asciiam(container);
+        anim.setChartData([
+            { label: "Alpha", value: 1250 },
+            { label: "Beta", value: 2500 },
+        ], { type: "bar", title: "A deliberately long chart title" });
+
+        anim.cols = 40;
+        anim.rows = 14;
+        const topScale = Array.from({ length: anim.cols }, (_, col) => anim._chartCell(col, 2, 0, 0).char).join("");
+        expect(topScale).toContain("2500");
+
+        anim.cols = 7;
+        anim.rows = 5;
+        const tinyLegend = Array.from({ length: anim.cols }, (_, col) => anim._chartCell(col, 4, 0, 0).char).join("");
+        expect(tinyLegend).not.toContain("Alpha");
+        expect(() => anim._draw(16.7)).not.toThrow();
+    });
 });
