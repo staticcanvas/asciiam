@@ -53,7 +53,7 @@ async function verifyBrowser(browserType, browserName) {
                 return nativeGetContext.call(this, type, ...args);
             };
         });
-        await page.goto(`${origin}/webutil/`, { waitUntil: "networkidle" });
+        await page.goto(`${origin}/webutil/`, { waitUntil: "load" });
 
         const assetRevisions = await page.evaluate(() => {
             const urls = [

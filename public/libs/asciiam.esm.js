@@ -1166,6 +1166,7 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             if (document.fonts && document.fonts.ready) {
                 document.fonts.ready
                     .then(() => {
+                        if (this._destroyed) return;
                         this._buildFontCache();
                         this._resize();
                     })
@@ -1249,6 +1250,9 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             this._rendererGeneration++;
             this.stop();
             this._clearMorph();
+            this._cancelLayerMedia(this._layers);
+            this._layers = null;
+            this.opts.layers = null;
             if (this._io) this._io.disconnect();
             if (this._ro) this._ro.disconnect();
             if (this._resizeRaf) cancelAnimationFrame(this._resizeRaf);
@@ -1266,6 +1270,8 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             this._animatedImageData = null;
             this._imageLoadToken++;
             this._imageCaptureToken++;
+            this._cancelPendingImageLoad();
+            this._abortImageCapture();
             if (this._imageRecaptureTimer !== null) clearTimeout(this._imageRecaptureTimer);
             this._imageRecaptureTimer = null;
             this._imageSampleCanvas = null;
@@ -1789,11 +1795,51 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
          * @returns {asciiam} `this`, for chaining
          */
         setLayers(layers) {
+            if (this._destroyed) return this;
             this._validateLayers(layers);
+            const previous = this._layers;
             this._layers = this._normalizeLayers(layers);
             this.opts.layers = this._layers;
+            this._cancelLayerMedia(previous);
             this._loadLayerMedia();
             return this;
+        }
+
+        /**
+         * Invalidates and releases media owned by superseded normalized layers.
+         * Image elements do not support AbortSignal; detaching their callbacks and
+         * bumping tokens prevents queued load events from entering stale layer
+         * state. glTF fetches receive an AbortSignal and are actively aborted.
+         *
+         * @private
+         * @param {Object[]|null} layers - layer generation being released
+         * @returns {void}
+         */
+        _cancelLayerMedia(layers) {
+            if (!layers) return;
+            for (const layer of layers) {
+                layer._imageLoadToken++;
+                if (layer._pendingImage) {
+                    layer._pendingImage.onload = null;
+                    layer._pendingImage.onerror = null;
+                    layer._pendingImage = null;
+                }
+                layer._modelLoadToken++;
+                layer._modelAbortController?.abort();
+                layer._modelAbortController = null;
+                layer._sourceImage = null;
+                layer._imageGrid = null;
+                layer._mesh = null;
+                layer._meshRasterizer = null;
+            }
+        }
+
+        /** Shallow equality for media options; a new nested object is conservatively treated as changed. */
+        _sameLayerMediaOptions(a, b) {
+            if (a === b) return true;
+            if (!a || !b) return !a && !b;
+            const keys = Object.keys(a);
+            return keys.length === Object.keys(b).length && keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && Object.is(a[key], b[key]));
         }
 
         /**
@@ -1897,17 +1943,19 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
                     _sourceImage: null,
                     _imageGrid: null,
                     _imageLoadToken: 0,
+                    _pendingImage: null,
                     _mesh: null,
                     _meshRasterizer: null,
                     _modelLoadToken: 0,
                     _modelAbortController: null,
                 };
-                if (prev && prev.image === image && prev._imageGrid) {
+                if (prev && prev.image === image && prev._sourceImage) {
                     normalized._sourceImage = prev._sourceImage;
-                    normalized._imageGrid = prev._imageGrid;
+                    if (this._sameLayerMediaOptions(prev.imageOptions, normalized.imageOptions)) normalized._imageGrid = prev._imageGrid;
                     normalized._imageLoadToken = prev._imageLoadToken;
                 }
-                if (prev && prev.meshPrimitive === meshPrimitive && prev.model === model && prev._mesh) {
+                if (prev && prev.meshPrimitive === meshPrimitive && prev.model === model
+                    && this._sameLayerMediaOptions(prev.modelOptions, normalized.modelOptions) && prev._mesh) {
                     normalized._mesh = prev._mesh;
                     normalized._meshRasterizer = prev._meshRasterizer;
                     normalized._modelLoadToken = prev._modelLoadToken;
@@ -1924,9 +1972,12 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
          * @returns {void}
          */
         _loadLayerMedia() {
-            if (!this._layers) return;
+            if (this._destroyed || !this._layers) return;
             for (const layer of this._layers) {
-                if (layer.image && !layer._imageGrid) this._loadLayerImage(layer);
+                if (layer.image && !layer._imageGrid) {
+                    if (layer._sourceImage) this._resampleLayerImage(layer);
+                    else this._loadLayerImage(layer);
+                }
                 if ((layer.meshPrimitive || layer.model) && !layer._mesh) this._loadLayerModel(layer);
             }
         }
@@ -1942,14 +1993,27 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
         _loadLayerImage(layer) {
             const token = ++layer._imageLoadToken;
             const img = new Image();
+            layer._pendingImage = img;
             img.crossOrigin = "anonymous";
             img.onload = () => {
-                if (token !== layer._imageLoadToken || this._destroyed) return;
+                if (token !== layer._imageLoadToken || this._destroyed || !this._layers?.includes(layer)) return;
+                layer._pendingImage = null;
+                img.onload = null;
+                img.onerror = null;
                 layer._sourceImage = img;
-                this._resampleLayerImage(layer);
+                try {
+                    this._resampleLayerImage(layer);
+                } catch (error) {
+                    layer._sourceImage = null;
+                    layer._imageGrid = null;
+                    this._reportError(error, "layer-image", { source: layer.image });
+                }
             };
             img.onerror = (error) => {
-                if (token !== layer._imageLoadToken || this._destroyed) return;
+                if (token !== layer._imageLoadToken || this._destroyed || !this._layers?.includes(layer)) return;
+                layer._pendingImage = null;
+                img.onload = null;
+                img.onerror = null;
                 console.warn("asciiam: failed to load layer image:", layer.image, error);
             };
             img.src = layer.image;
@@ -1985,13 +2049,16 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             }
             this._sourceImage = layer._sourceImage;
             this._imageGrid = null;
-            this._resampleImage();
-            layer._imageGrid = this._imageGrid;
-            if (keys) {
-                for (const key of keys) this.opts[key] = restore[key];
+            try {
+                this._resampleImage();
+                layer._imageGrid = this._imageGrid;
+            } finally {
+                if (keys) {
+                    for (const key of keys) this.opts[key] = restore[key];
+                }
+                this._sourceImage = savedSourceImage;
+                this._imageGrid = savedImageGrid;
             }
-            this._sourceImage = savedSourceImage;
-            this._imageGrid = savedImageGrid;
         }
 
         /**
@@ -2029,15 +2096,17 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
                     ...modelOptions.limits,
                 },
             }).then((mesh) => {
-                if (token !== layer._modelLoadToken || this._destroyed) return;
+                if (token !== layer._modelLoadToken || this._destroyed || !this._layers?.includes(layer)) return;
                 layer._mesh = normalizeMeshData(mesh, {
                     maxVertices: this.opts.meshMaxVertices,
                     maxPrimitives: this.opts.meshMaxPrimitives,
                 });
                 layer._meshRasterizer = new MeshCellRasterizer(this.cols || 1, this.rows || 1);
             }).catch((error) => {
-                if (token !== layer._modelLoadToken || error?.name === "AbortError") return;
+                if (token !== layer._modelLoadToken || this._destroyed || error?.name === "AbortError") return;
                 console.warn("asciiam: failed to load layer model:", layer.model, error);
+            }).finally(() => {
+                if (layer._modelAbortController === controller) layer._modelAbortController = null;
             });
         }
 
@@ -2163,6 +2232,7 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
          * @fires asciiam#modelError
          */
         async setModel(source, options = {}) {
+            if (this._destroyed) return null;
             if (source === null || source === undefined || source === "") {
                 this.clearModel();
                 return null;
@@ -2185,8 +2255,9 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
                         ...options.limits,
                     },
                     onProgress: (progress) => {
+                        if (token !== this._modelLoadToken || this._destroyed) return;
                         options.onProgress?.(progress);
-                        if (token === this._modelLoadToken) this._emit("modelProgress", progress);
+                        this._emit("modelProgress", progress);
                     },
                 });
                 if (token !== this._modelLoadToken || this._destroyed) return null;
@@ -2867,11 +2938,11 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             if (imageLoad || modelLoad) {
                 sequence.stepLoading = true;
                 Promise.all([imageLoad, modelLoad].filter(Boolean)).then((resources) => {
-                    if (resources.some((resource) => !resource) || sequence.activationToken !== activationToken) return;
+                    if (this._destroyed || resources.some((resource) => !resource) || sequence.activationToken !== activationToken) return;
                     sequence.stepLoading = false;
                     if (sequence.running) this._commitSequenceStep(step);
                 }).catch((error) => {
-                    if (sequence.activationToken !== activationToken) return;
+                    if (this._destroyed || sequence.activationToken !== activationToken) return;
                     sequence.stepLoading = false;
                     sequence.running = false;
                     this._clearMorph();
@@ -3368,6 +3439,8 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
         _cancelSequenceLoads() {
             this._imageLoadToken++;
             this._imageCaptureToken++;
+            this._cancelPendingImageLoad();
+            this._abortImageCapture();
             this._modelLoadToken++;
             this._modelAbortController?.abort();
         }
@@ -3428,10 +3501,13 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
          * @throws {*} rejects with the underlying `<img>` error event if loading fails and wasn't superseded
          */
         setImage(src, options = {}) {
+            if (this._destroyed) return Promise.resolve(null);
             if (src === null || src === undefined || src === "") {
                 this.clearImage();
                 return Promise.resolve(null);
             }
+            this._cancelPendingImageLoad();
+            this._abortImageCapture();
             this.opts.image = String(src);
             const token = ++this._imageLoadToken;
             const captureToken = ++this._imageCaptureToken;
@@ -3442,44 +3518,82 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             this._imageFrameIndex = 0;
             return new Promise((resolve, reject) => {
                 const img = new Image();
+                const pending = { img, resolve };
+                this._pendingImageLoad = pending;
+                const settle = (value, rejected = false) => {
+                    if (this._pendingImageLoad === pending) this._pendingImageLoad = null;
+                    img.onload = null;
+                    img.onerror = null;
+                    if (rejected) reject(value);
+                    else resolve(value);
+                };
                 img.crossOrigin = "anonymous";
                 img.onload = async () => {
                     if (token !== this._imageLoadToken || this._destroyed) {
-                        resolve(null);
+                        settle(null);
                         return;
                     }
-                    this._sourceImage = img;
-                    this._loadedImageSource = String(src);
-                    this._loadedImageOptionsKey = options.animated === undefined ? "" : String(!!options.animated);
-                    this._animatedImage = options.animated ?? /^(?:data:image\/gif)|\.gif(?:$|[?#])/i.test(String(src));
-                    this._imageFrameAccumulator = 0;
-                    this._resampleImage();
-                    if (this._animatedImage) {
-                        try {
-                            await this._captureAnimatedImageFrames(src, token, captureToken);
-                        } catch (error) {
-                            // Browser-timed <img> sampling remains the compatibility
-                            // path when WebCodecs or a fetchable response is unavailable.
-                            console.warn("asciiam: exact GIF frame capture unavailable; using browser frame sampling.", error);
+                    try {
+                        this._sourceImage = img;
+                        this._loadedImageSource = String(src);
+                        this._loadedImageOptionsKey = options.animated === undefined ? "" : String(!!options.animated);
+                        this._animatedImage = options.animated ?? /^(?:data:image\/gif)|\.gif(?:$|[?#])/i.test(String(src));
+                        this._imageFrameAccumulator = 0;
+                        this._resampleImage();
+                        if (this._animatedImage) {
+                            try {
+                                await this._captureAnimatedImageFrames(src, token, captureToken);
+                            } catch (error) {
+                                // Browser-timed <img> sampling remains the compatibility
+                                // path when WebCodecs or a fetchable response is unavailable.
+                                if (token === this._imageLoadToken && !this._destroyed && error?.name !== "AbortError") {
+                                    console.warn("asciiam: exact GIF frame capture unavailable; using browser frame sampling.", error);
+                                }
+                            }
+                        }
+                        if (token !== this._imageLoadToken || this._destroyed) settle(null);
+                        else settle(img);
+                    } catch (error) {
+                        if (token !== this._imageLoadToken || this._destroyed) settle(null);
+                        else {
+                            this._reportError(error, "image-load", { source: String(src) });
+                            settle(error, true);
                         }
                     }
-                    if (token !== this._imageLoadToken || this._destroyed) {
-                        resolve(null);
-                        return;
-                    }
-                    resolve(img);
                 };
                 img.onerror = (err) => {
                     if (token !== this._imageLoadToken || this._destroyed) {
-                        resolve(null);
+                        settle(null);
                         return;
                     }
                     console.warn("asciiam: failed to load image:", src);
-                    if (this.opts.onImageError) this.opts.onImageError(err);
-                    reject(err);
+                    if (this.opts.onImageError) {
+                        try {
+                            this.opts.onImageError(err);
+                        } catch (error) {
+                            this._reportError(error, "event-listener", { event: "imageError" });
+                        }
+                    }
+                    settle(err, true);
                 };
                 img.src = src;
             });
+        }
+
+        /** Detaches an obsolete image element and resolves its pending setImage() promise. */
+        _cancelPendingImageLoad() {
+            const pending = this._pendingImageLoad;
+            if (!pending) return;
+            this._pendingImageLoad = null;
+            pending.img.onload = null;
+            pending.img.onerror = null;
+            pending.resolve(null);
+        }
+
+        /** Aborts the fetch phase of GIF capture; decoded-frame work uses tokens. */
+        _abortImageCapture() {
+            this._imageCaptureAbortController?.abort();
+            this._imageCaptureAbortController = null;
         }
 
         /**
@@ -3491,6 +3605,8 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
         clearImage() {
             this._imageLoadToken++;
             this._imageCaptureToken++;
+            this._cancelPendingImageLoad();
+            this._abortImageCapture();
             if (this._imageRecaptureTimer !== null) clearTimeout(this._imageRecaptureTimer);
             this._imageRecaptureTimer = null;
             this._sourceImage = null;
@@ -3528,11 +3644,19 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             const Decoder = globalThis.ImageDecoder;
             if (typeof Decoder !== "function") return false;
             if (typeof Decoder.isTypeSupported === "function" && !await Decoder.isTypeSupported("image/gif")) return false;
+            if (token !== this._imageLoadToken || captureToken !== this._imageCaptureToken || this._destroyed) return false;
             let data = this._animatedImageData;
             if (!data) {
-                const response = await fetch(src);
-                if (!response.ok) throw new Error(`GIF fetch failed with ${response.status}`);
-                data = await response.arrayBuffer();
+                const controller = new AbortController();
+                this._abortImageCapture();
+                this._imageCaptureAbortController = controller;
+                try {
+                    const response = await fetch(src, { signal: controller.signal });
+                    if (!response.ok) throw new Error(`GIF fetch failed with ${response.status}`);
+                    data = await response.arrayBuffer();
+                } finally {
+                    if (this._imageCaptureAbortController === controller) this._imageCaptureAbortController = null;
+                }
                 if (token !== this._imageLoadToken || captureToken !== this._imageCaptureToken || this._destroyed) return false;
                 this._animatedImageData = data;
             }
@@ -3551,6 +3675,7 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
                     const result = await decoder.decode({ frameIndex: index, completeFramesOnly: true });
                     const image = result.image;
                     try {
+                        if (token !== this._imageLoadToken || captureToken !== this._imageCaptureToken || this._destroyed) return false;
                         this._sourceImage = image;
                         this._resampleImage();
                         const decodedGrid = this._imageGrid;
@@ -3560,10 +3685,15 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
                         // a second full-grid allocation for every decoded frame.
                         frames[index] = { grid: decodedGrid, duration };
                     } finally {
-                        if (this._sourceImage === image) this._sourceImage = originalSource;
-                        // Decoding is preparation, not playback. Keep the previously
-                        // presented grid stable until the complete frame set is ready.
-                        this._imageGrid = visibleGrid;
+                        if (this._destroyed) {
+                            this._sourceImage = null;
+                            this._imageGrid = null;
+                        } else if (token === this._imageLoadToken && captureToken === this._imageCaptureToken) {
+                            if (this._sourceImage === image) this._sourceImage = originalSource;
+                            // Decoding is preparation, not playback. Keep the previously
+                            // presented grid stable until the complete frame set is ready.
+                            this._imageGrid = visibleGrid;
+                        }
                         if (typeof image.close === "function") image.close();
                     }
                     // Long GIFs should not monopolize the main thread while their
@@ -3602,7 +3732,9 @@ import { WebGL2GlyphRenderer, WebGPUGlyphRenderer } from "./renderers.js";
             this._imageRecaptureTimer = setTimeout(() => {
                 this._imageRecaptureTimer = null;
                 this._captureAnimatedImageFrames(null, token, captureToken).catch((error) => {
-                    console.warn("asciiam: GIF frame recapture unavailable; using browser frame sampling.", error);
+                    if (token === this._imageLoadToken && captureToken === this._imageCaptureToken && !this._destroyed && error?.name !== "AbortError") {
+                        console.warn("asciiam: GIF frame recapture unavailable; using browser frame sampling.", error);
+                    }
                 });
             }, 180);
         }

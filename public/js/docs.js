@@ -4,7 +4,7 @@
  * @module docs
  */
 
-import { Lume } from "../libs/lume/lume.mjs?v=a35903b0490e";
+import { Lume } from "../libs/lume/lume.mjs?v=51740025e93b";
 
 // Auto-discovers every current and future [data-lume]/[data-lume-content] element on the page.
 new Lume({ tier: "minimal" });
@@ -400,7 +400,7 @@ if (document.readyState === "loading") {
     initThemeToggle();
 }
 
-import { initAllHeroCompactElements } from "./asciiam-animations.js?v=a35903b0490e";
+import { initAllHeroCompactElements } from "./asciiam-animations.js?v=51740025e93b";
 
 // Mount ASCII background animations on all .hero.hero-compact page header elements
 const mountCompactHeroes = () => {

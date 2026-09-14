@@ -4,7 +4,7 @@
  * @module examples
  */
 
-import asciiam from "../libs/asciiam.esm.js?v=a35903b0490e";
+import asciiam from "../libs/asciiam.esm.js?v=51740025e93b";
 
 const root = document.querySelector("[data-examples-playground]");
 

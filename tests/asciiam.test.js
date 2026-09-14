@@ -1947,6 +1947,155 @@ describe("asciiam lifecycle", () => {
         animation.destroy();
     });
 
+    it("settles and detaches superseded instance-wide image loads", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const images = [];
+        globalThis.Image = class MockImage {
+            constructor() { images.push(this); }
+            set src(value) { this.currentSrc = value; }
+        };
+        const animation = new asciiam(host, { respectReducedMotion: false });
+        const originalSource = animation._sourceImage;
+        const oldLoad = animation.setImage("/old.png");
+        const lateOnload = images[0].onload;
+        const newLoad = animation.setImage("/new.png");
+        expect(images[0].onload).toBeNull();
+        expect(await oldLoad).toBeNull();
+        lateOnload();
+        expect(animation._sourceImage).toBe(originalSource);
+        animation.destroy();
+        expect(images[1].onload).toBeNull();
+        expect(await newLoad).toBeNull();
+    });
+
+    it("rejects a failed image load even when its application error callback throws", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        const images = [];
+        globalThis.Image = class MockImage {
+            constructor() { images.push(this); }
+            set src(value) { this.currentSrc = value; }
+        };
+        const callbackError = new Error("error callback failed");
+        const networkError = new Error("image request failed");
+        const animation = new asciiam(host, {
+            respectReducedMotion: false,
+            onImageError: () => { throw callbackError; },
+        });
+        const errors = [];
+        animation.on("error", (detail) => errors.push(detail));
+        const load = animation.setImage("/missing.png");
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        images[0].onerror(networkError);
+        await expect(load).rejects.toBe(networkError);
+        expect(errors).toEqual([expect.objectContaining({ error: callbackError, phase: "event-listener", event: "imageError" })]);
+        warn.mockRestore();
+        animation.destroy();
+    });
+
+    it("aborts a pending GIF fetch when its image capture is cancelled", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        globalThis.ImageDecoder = class {
+            static isTypeSupported = jest.fn(async () => true);
+        };
+        const signals = [];
+        globalThis.fetch = jest.fn((_, { signal }) => {
+            signals.push(signal);
+            return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
+        });
+        const animation = new asciiam(host, { respectReducedMotion: false });
+        const capture = animation._captureAnimatedImageFrames("/pending.gif").catch((error) => error);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(signals).toHaveLength(1);
+        animation.clearImage();
+        expect(signals[0].aborted).toBe(true);
+        expect((await capture).name).toBe("AbortError");
+        animation.destroy();
+    });
+
+    it("closes a GIF bitmap returned after destroy without restoring stale media", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        let resolveDecode;
+        const closeBitmap = jest.fn();
+        const closeDecoder = jest.fn();
+        const decode = jest.fn(() => new Promise((resolve) => { resolveDecode = resolve; }));
+        globalThis.ImageDecoder = class {
+            static isTypeSupported = jest.fn(async () => true);
+            constructor() {
+                this.tracks = { ready: Promise.resolve(), selectedTrack: { frameCount: 2 } };
+            }
+            decode = decode;
+            close = closeDecoder;
+        };
+        const animation = new asciiam(host, { respectReducedMotion: false });
+        animation._animatedImageData = new ArrayBuffer(8);
+        animation._sourceImage = { width: 1, height: 1 };
+        animation._imageGrid = { chars: ["V"] };
+        const ready = jest.fn();
+        animation.on("imageFramesReady", ready);
+        const capture = animation._captureAnimatedImageFrames(null);
+        for (let tick = 0; tick < 5 && !resolveDecode; tick++) await Promise.resolve();
+        expect(decode).toHaveBeenCalledTimes(1);
+        animation.destroy();
+        resolveDecode({ image: { duration: 40000, displayWidth: 1, displayHeight: 1, close: closeBitmap } });
+        expect(await capture).toBe(false);
+        expect(closeBitmap).toHaveBeenCalledTimes(1);
+        expect(closeDecoder).toHaveBeenCalledTimes(1);
+        expect(animation._sourceImage).toBeNull();
+        expect(animation._imageGrid).toBeNull();
+        expect(ready).not.toHaveBeenCalled();
+    });
+
+    it("does not overwrite a newer image with a cancelled GIF decode result", async () => {
+        const host = document.querySelector("#host");
+        Object.defineProperties(host, {
+            clientWidth: { configurable: true, value: 320 },
+            clientHeight: { configurable: true, value: 180 },
+        });
+        let resolveDecode;
+        const closeBitmap = jest.fn();
+        globalThis.ImageDecoder = class {
+            static isTypeSupported = jest.fn(async () => true);
+            constructor() { this.tracks = { ready: Promise.resolve(), selectedTrack: { frameCount: 2 } }; }
+            decode() { return new Promise((resolve) => { resolveDecode = resolve; }); }
+            close() {}
+        };
+        const animation = new asciiam(host, { respectReducedMotion: false });
+        animation._animatedImageData = new ArrayBuffer(8);
+        animation._sourceImage = { width: 1, height: 1 };
+        animation._imageGrid = { chars: ["O"] };
+        const capture = animation._captureAnimatedImageFrames(null);
+        for (let tick = 0; tick < 5 && !resolveDecode; tick++) await Promise.resolve();
+        expect(resolveDecode).toBeDefined();
+        animation.clearImage();
+        const newerSource = { width: 2, height: 2 };
+        const newerGrid = { chars: ["N"] };
+        animation._sourceImage = newerSource;
+        animation._imageGrid = newerGrid;
+        resolveDecode({ image: { duration: 40000, close: closeBitmap } });
+        expect(await capture).toBe(false);
+        expect(closeBitmap).toHaveBeenCalledTimes(1);
+        expect(animation._sourceImage).toBe(newerSource);
+        expect(animation._imageGrid).toBe(newerGrid);
+        animation.destroy();
+    });
+
     it("advances captured GIF grids using their decoded durations", () => {
         const animation = new asciiam(document.querySelector("#host"), { respectReducedMotion: false });
         const first = { cols: 1, rows: 1, chars: ["A"], colors: [null] };
@@ -2828,6 +2977,114 @@ describe("asciiam lifecycle", () => {
             expect(layer._imageGrid.chars.length).toBe(animation.cols * animation.rows);
             // Loading the layer's own image must never populate the shared global slot.
             expect(animation._imageGrid).toBeFalsy();
+            animation.destroy();
+        });
+
+        it("invalidates a replaced layer image before a late onload can resample it", () => {
+            const host = document.querySelector("#host");
+            Object.defineProperties(host, {
+                clientWidth: { configurable: true, value: 320 },
+                clientHeight: { configurable: true, value: 180 },
+            });
+            const pendingImages = [];
+            globalThis.Image = class MockImage {
+                constructor() {
+                    this.naturalWidth = 4;
+                    this.naturalHeight = 4;
+                    pendingImages.push(this);
+                }
+                set src(value) { this.currentSrc = value; }
+            };
+            const animation = new asciiam(host, { respectReducedMotion: false });
+            const resample = jest.spyOn(animation, "_resampleLayerImage").mockImplementation(() => {});
+            animation.setLayers([{ mode: "image", image: "/old.png" }]);
+            const lateOnload = pendingImages[0].onload;
+            animation.setLayers([{ mode: "image", image: "/new.png" }]);
+            expect(pendingImages).toHaveLength(2);
+            expect(pendingImages[0].onload).toBeNull();
+            lateOnload();
+            expect(resample).not.toHaveBeenCalled();
+            pendingImages[1].onload();
+            expect(resample).toHaveBeenCalledTimes(1);
+            animation.destroy();
+            expect(pendingImages[1].onload).toBeNull();
+        });
+
+        it("aborts retained layer model requests on replacement and destroy", () => {
+            const host = document.querySelector("#host");
+            Object.defineProperties(host, {
+                clientWidth: { configurable: true, value: 320 },
+                clientHeight: { configurable: true, value: 180 },
+            });
+            const signals = [];
+            globalThis.fetch = jest.fn((_, { signal }) => {
+                signals.push(signal);
+                return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }));
+            });
+            const animation = new asciiam(host, { respectReducedMotion: false });
+            animation.setLayers([{ mode: "mesh", model: "/old.glb" }]);
+            animation.setLayers([{ mode: "mesh", model: "/new.glb" }]);
+            expect(signals).toHaveLength(2);
+            expect(signals[0].aborted).toBe(true);
+            expect(signals[1].aborted).toBe(false);
+            animation.destroy();
+            expect(signals[1].aborted).toBe(true);
+        });
+
+        it("resamples a loaded layer image when only sampling options change", () => {
+            const host = document.querySelector("#host");
+            Object.defineProperties(host, {
+                clientWidth: { configurable: true, value: 320 },
+                clientHeight: { configurable: true, value: 180 },
+            });
+            const images = [];
+            globalThis.Image = class MockImage {
+                constructor() { images.push(this); }
+                set src(value) { this.currentSrc = value; }
+            };
+            const animation = new asciiam(host, { respectReducedMotion: false });
+            const resample = jest.spyOn(animation, "_resampleLayerImage").mockImplementation((layer) => {
+                layer._imageGrid = { imageScale: layer.imageOptions.imageScale };
+            });
+            animation.setLayers([{ mode: "image", image: "/same.png", imageOptions: { imageScale: 1 } }]);
+            images[0].onload();
+            const firstGrid = animation._layers[0]._imageGrid;
+            animation.setLayers([{ mode: "image", image: "/same.png", imageOptions: { imageScale: 2 } }]);
+            expect(images).toHaveLength(1);
+            expect(resample).toHaveBeenCalledTimes(2);
+            expect(animation._layers[0]._imageGrid).toEqual({ imageScale: 2 });
+            expect(animation._layers[0]._imageGrid).not.toBe(firstGrid);
+            animation.destroy();
+        });
+
+        it("restores shared media and options after asynchronous layer-image sampling fails", () => {
+            const host = document.querySelector("#host");
+            Object.defineProperties(host, {
+                clientWidth: { configurable: true, value: 320 },
+                clientHeight: { configurable: true, value: 180 },
+            });
+            const images = [];
+            globalThis.Image = class MockImage {
+                constructor() { images.push(this); }
+                set src(value) { this.currentSrc = value; }
+            };
+            const animation = new asciiam(host, { respectReducedMotion: false });
+            const sharedSource = { width: 1, height: 1 };
+            const sharedGrid = { chars: ["S"] };
+            animation._sourceImage = sharedSource;
+            animation._imageGrid = sharedGrid;
+            const originalScale = animation.opts.imageScale;
+            const failure = new Error("sampling failed");
+            jest.spyOn(animation, "_resampleImage").mockImplementation(() => { throw failure; });
+            const errors = [];
+            animation.on("error", (detail) => errors.push(detail));
+            animation.setLayers([{ mode: "image", image: "/broken.png", imageOptions: { imageScale: 2 } }]);
+            expect(() => images[0].onload()).not.toThrow();
+            expect(errors).toEqual([expect.objectContaining({ error: failure, phase: "layer-image", source: "/broken.png" })]);
+            expect(animation._sourceImage).toBe(sharedSource);
+            expect(animation._imageGrid).toBe(sharedGrid);
+            expect(animation.opts.imageScale).toBe(originalScale);
+            expect(animation._layers[0]._imageGrid).toBeNull();
             animation.destroy();
         });
     });
